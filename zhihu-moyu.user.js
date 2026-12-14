@@ -1,0 +1,1135 @@
+// ==UserScript==
+// @name         知乎摸鱼阅读
+// @namespace    zhihu-moyu
+// @version      1.1.2
+// @updateURL    https://scripts.fengbujue.com/misc/zhihu-moyu.meta.js
+// @downloadURL  https://scripts.fengbujue.com/misc/zhihu-moyu.user.js
+// @description  只保留「大家都在搜」和中间正文，隐藏顶栏与发想法框，热搜固定在右侧。Alt+Z 或连按两下 Esc 为老板键，Alt+X 切换精简模式。
+// @author       Cid Cheung
+// @license      MIT
+// @match        *://www.zhihu.com/*
+// @match        *://zhuanlan.zhihu.com/*
+// @run-at       document-start
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @noframes
+// ==/UserScript==
+
+/*
+ * 知乎摸鱼阅读 1.1.2
+ *
+ * 精简模式（默认开启）：保持知乎原色原图，隐藏整条顶栏和首页「发想法」创作框，
+ * 侧栏只留「大家都在搜」并在右侧原位常驻（滚动时 sticky），正文居中。
+ * 老板键会用一张空白「文档」遮住整个页面，标题也会换成「文档」。
+ * 本脚本不发起任何网络请求，也不读取或上传账号数据。
+ *
+ * 1.1.2：脚本头加入 scripts.fengbujue.com 的更新地址（@updateURL / @downloadURL），功能不变。
+ * 1.1.1：右栏改为白名单路径隐藏，避免 Sticky/Card 包裹层把其他模块一起放行。
+ * 1.1.0：去掉灰色配色与图片灰度；整条顶栏与发想法框隐藏并清掉占位高度；
+ * 「大家都在搜」不再移到正文上方，留在右侧并固定显示。
+ */
+(function () {
+  'use strict';
+
+  var PREFIX = 'zhihu-moyu:';
+  var STYLE_ID = 'zhihu-moyu-style';
+  var BOSS_ID = 'zhihu-moyu-boss';
+  var HIDE_ATTR = 'data-zhihu-moyu-hide';
+  var ESC_WINDOW_MS = 500;
+  var WRITE_PHRASES = [
+    '分享此刻的想法',
+    '分享你的想法',
+    '写下你的想法',
+    '分享你的新想法'
+  ];
+
+  var DEFAULTS = {
+    compact: true,
+    boss: false,
+    hideImages: false
+  };
+
+  var state = {
+    compact: DEFAULTS.compact,
+    boss: DEFAULTS.boss,
+    hideImages: DEFAULTS.hideImages,
+    lastEsc: 0,
+    scheduled: false,
+    savedTitle: '',
+    titleSaved: false
+  };
+
+  function storageGet(key, fallback) {
+    try {
+      if (typeof GM_getValue === 'function') return GM_getValue(key, fallback);
+    } catch (e) { /* ignore */ }
+    try {
+      var raw = localStorage.getItem(PREFIX + key);
+      return raw == null ? fallback : JSON.parse(raw);
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  function storageSet(key, value) {
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(key, value);
+    } catch (e) { /* ignore */ }
+    try {
+      localStorage.setItem(PREFIX + key, JSON.stringify(value));
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadSettings() {
+    state.compact = storageGet('compact', DEFAULTS.compact) !== false;
+    state.boss = storageGet('boss', DEFAULTS.boss) === true;
+    // 1.0.0 曾用 images = gray|hide|show，灰度已取消，只保留隐藏开关
+    if (storageGet('hideImages', null) != null) {
+      state.hideImages = storageGet('hideImages', false) === true;
+    } else {
+      state.hideImages = storageGet('images', 'show') === 'hide';
+    }
+  }
+
+  function saveSetting(key, value) {
+    state[key] = value;
+    storageSet(key, value);
+  }
+
+  function isSigninPage() {
+    var path = location.pathname || '';
+    return path.indexOf('/signin') === 0 || path.indexOf('/account') === 0;
+  }
+
+  function cssText() {
+    return [
+      '/* 精简模式不改配色，只隐藏控件并调整布局 */',
+      'html.zhihu-moyu-compact {',
+      '  scroll-padding-top: 0 !important;',
+      '}',
+      'html.zhihu-moyu-compact body {',
+      '  padding-top: 0 !important;',
+      '  margin-top: 0 !important;',
+      '}',
+
+      '/* 整条顶栏（含搜索、关注/推荐/热榜）及 fixed 包裹层、62px 占位 */',
+      'html.zhihu-moyu-compact .AppHeader,',
+      'html.zhihu-moyu-compact header.AppHeader,',
+      'html.zhihu-moyu-compact header[role="banner"],',
+      'html.zhihu-moyu-compact .Sticky.AppHeader,',
+      'html.zhihu-moyu-compact .AppHeader-inner,',
+      'html.zhihu-moyu-compact .Sticky--holder,',
+      'html.zhihu-moyu-compact div:has(> header.AppHeader),',
+      'html.zhihu-moyu-compact div:has(> header[role="banner"]),',
+      'html.zhihu-moyu-compact div:has(> .AppHeader),',
+      'html.zhihu-moyu-compact header.AppHeader + div:empty,',
+      'html.zhihu-moyu-compact div:has(> header.AppHeader) + div:empty,',
+      'html.zhihu-moyu-compact div:has(> .AppHeader) + div:empty {',
+      '  display: none !important;',
+      '  visibility: hidden !important;',
+      '  height: 0 !important;',
+      '  max-height: 0 !important;',
+      '  min-height: 0 !important;',
+      '  overflow: hidden !important;',
+      '  margin: 0 !important;',
+      '  padding: 0 !important;',
+      '  pointer-events: none !important;',
+      '  opacity: 0 !important;',
+      '}',
+
+      '/* 首页发想法 / 创作入口（类名路径；文本匹配走 JS） */',
+      'html.zhihu-moyu-compact .WriteArea,',
+      'html.zhihu-moyu-compact [class*="WriteArea"],',
+      'html.zhihu-moyu-compact .GlobalWrite,',
+      'html.zhihu-moyu-compact .TopstoryWrite,',
+      'html.zhihu-moyu-compact [class*="TopstoryWrite"],',
+      'html.zhihu-moyu-compact .HomeWrite,',
+      'html.zhihu-moyu-compact [class*="HomeWrite"],',
+      'html.zhihu-moyu-compact .WriteIndex,',
+      'html.zhihu-moyu-compact [class*="WriteIndex"],',
+      'html.zhihu-moyu-compact .Topstory-write {',
+      '  display: none !important;',
+      '}',
+
+      '/* JS 标记的隐藏节点 */',
+      'html.zhihu-moyu-compact [' + HIDE_ATTR + '] {',
+      '  display: none !important;',
+      '  visibility: hidden !important;',
+      '  height: 0 !important;',
+      '  max-height: 0 !important;',
+      '  overflow: hidden !important;',
+      '  margin: 0 !important;',
+      '  padding: 0 !important;',
+      '  pointer-events: none !important;',
+      '}',
+
+      '/* 正文与右栏成行居中，避免把右栏挤进正文宽度里 */',
+      'html.zhihu-moyu-compact .Topstory-container,',
+      'html.zhihu-moyu-compact .Search-container,',
+      'html.zhihu-moyu-compact [data-zhihu-moyu-row] {',
+      '  display: flex !important;',
+      '  flex-wrap: nowrap !important;',
+      '  justify-content: center !important;',
+      '  align-items: stretch !important;',
+      '  gap: 16px;',
+      '  max-width: 1100px !important;',
+      '  width: auto !important;',
+      '  margin-left: auto !important;',
+      '  margin-right: auto !important;',
+      '  float: none !important;',
+      '}',
+      'html.zhihu-moyu-compact .Question-mainColumn,',
+      'html.zhihu-moyu-compact .Topstory-mainColumn,',
+      'html.zhihu-moyu-compact .TopstoryMain,',
+      'html.zhihu-moyu-compact .Post-Main,',
+      'html.zhihu-moyu-compact .Post-NormalMain,',
+      'html.zhihu-moyu-compact #SearchMain,',
+      'html.zhihu-moyu-compact .SearchMain {',
+      '  max-width: 760px !important;',
+      '  width: 100% !important;',
+      '  flex: 1 1 694px;',
+      '  float: none !important;',
+      '  margin-left: 0 !important;',
+      '  margin-right: 0 !important;',
+      '}',
+      'html.zhihu-moyu-compact .QuestionHeader {',
+      '  max-width: 1100px !important;',
+      '  margin-left: auto !important;',
+      '  margin-right: auto !important;',
+      '}',
+
+      '/* 右栏本身保留；只靠隐藏子模块。热搜常驻 sticky */',
+      'html.zhihu-moyu-compact .Question-sideColumn,',
+      'html.zhihu-moyu-compact .Topstory-sideColumn,',
+      'html.zhihu-moyu-compact .GlobalSideBar,',
+      'html.zhihu-moyu-compact .Post-SideColumn,',
+      'html.zhihu-moyu-compact .Profile-sideColumn,',
+      'html.zhihu-moyu-compact .SearchSideBar,',
+      'html.zhihu-moyu-compact [class*="sideColumn"],',
+      'html.zhihu-moyu-compact [class*="SideColumn"],',
+      'html.zhihu-moyu-compact [data-za-detail-view-path-module="RightSideBar"],',
+      'html.zhihu-moyu-compact [data-zhihu-moyu-sidebar],',
+      'html.zhihu-moyu-compact [data-moyu-sidebar] {',
+      '  visibility: visible !important;',
+      '  height: auto !important;',
+      '  max-height: none !important;',
+      '  min-height: 0 !important;',
+      '  overflow: visible !important;',
+      '  flex: 0 0 296px;',
+      '  width: 296px !important;',
+      '  float: none !important;',
+      '}',
+      'html.zhihu-moyu-compact [data-moyu-path],',
+      'html.zhihu-moyu-compact [data-moyu-keep],',
+      'html.zhihu-moyu-compact .HotSearchCard,',
+      'html.zhihu-moyu-compact [data-zhihu-moyu-hotsearch] {',
+      '  visibility: visible !important;',
+      '  height: auto !important;',
+      '  max-height: none !important;',
+      '  overflow: visible !important;',
+      '  pointer-events: auto !important;',
+      '  opacity: 1 !important;',
+      '}',
+      'html.zhihu-moyu-compact [data-moyu-keep],',
+      'html.zhihu-moyu-compact .HotSearchCard,',
+      'html.zhihu-moyu-compact [data-zhihu-moyu-hotsearch] {',
+      '  position: sticky !important;',
+      '  top: 12px !important;',
+      '  z-index: 4 !important;',
+      '}',
+      'html.zhihu-moyu-compact .AppBanner,',
+      'html.zhihu-moyu-compact .Card.AppBanner,',
+      'html.zhihu-moyu-compact [data-za-detail-view-path-module="RelatedQuestions"],',
+      'html.zhihu-moyu-compact .Card:has(.SimilarQuestions-title),',
+      'html.zhihu-moyu-compact .KfeCollection-CreateSaltCard {',
+      '  display: none !important;',
+      '}',
+
+      '/* 广告、悬浮按钮、底栏、下载引导 */',
+      'html.zhihu-moyu-compact .CornerButtons,',
+      'html.zhihu-moyu-compact .CornerButton,',
+      'html.zhihu-moyu-compact .CornerAnimayedFlex,',
+      'html.zhihu-moyu-compact .KanshanCornerButton,',
+      'html.zhihu-moyu-compact [class*="CornerButton"],',
+      'html.zhihu-moyu-compact [class*="FloatCard"],',
+      'html.zhihu-moyu-compact .Pc-card,',
+      'html.zhihu-moyu-compact .Pc-word,',
+      'html.zhihu-moyu-compact .Card.Banner,',
+      'html.zhihu-moyu-compact .Banner,',
+      'html.zhihu-moyu-compact .TopstoryItem--advertCard,',
+      'html.zhihu-moyu-compact [class*="Advert"],',
+      'html.zhihu-moyu-compact .Footer,',
+      'html.zhihu-moyu-compact footer,',
+      'html.zhihu-moyu-compact .PageBottomFooter,',
+      'html.zhihu-moyu-compact .ExploreHomePage-footer,',
+      'html.zhihu-moyu-compact .ExploreHomePage-specialsLogin {',
+      '  display: none !important;',
+      '}',
+
+      '/* 登录弹窗：不影响 /signin 整页登录 */',
+      'html.zhihu-moyu-compact:not(.zhihu-moyu-signin) .Modal-wrapper:has(.SignContainer),',
+      'html.zhihu-moyu-compact:not(.zhihu-moyu-signin) .Modal-wrapper:has(.SignFlow),',
+      'html.zhihu-moyu-compact:not(.zhihu-moyu-signin) .Modal-wrapper:has(.Login-content),',
+      'html.zhihu-moyu-compact:not(.zhihu-moyu-signin) .Question-mainColumnLogin {',
+      '  display: none !important;',
+      '}',
+      'html.zhihu-moyu-compact:not(.zhihu-moyu-signin) body.Modal--open {',
+      '  overflow: auto !important;',
+      '}',
+
+      '/* 问题页下滑悬浮标题栏；搜索页 PageHeader 含 SearchTabs，需保留 */',
+      'html.zhihu-moyu-compact .PageHeader:not(:has(.SearchTabs)) { display: none !important; }',
+      'html.zhihu-moyu-compact .PageHeader:has(.SearchTabs) { top: 0 !important; }',
+
+      '/* 可选：隐藏正文图片，默认关闭，不改颜色 */',
+      'html.zhihu-moyu-img-hide .RichText img,',
+      'html.zhihu-moyu-img-hide .RichContent img,',
+      'html.zhihu-moyu-img-hide .ContentItem img,',
+      'html.zhihu-moyu-img-hide .TopstoryItem img,',
+      'html.zhihu-moyu-img-hide .Post-content img,',
+      'html.zhihu-moyu-img-hide .TitleImage,',
+      'html.zhihu-moyu-img-hide .TitleImage img,',
+      'html.zhihu-moyu-img-hide video,',
+      'html.zhihu-moyu-img-hide .GifPlayer,',
+      'html.zhihu-moyu-img-hide .ZVideoItem {',
+      '  display: none !important;',
+      '}',
+
+      '/* 老板键：空白文档遮罩 */',
+      '#' + BOSS_ID + ' { display: none; }',
+      'html.zhihu-moyu-boss #' + BOSS_ID + ' {',
+      '  display: block;',
+      '  position: fixed;',
+      '  inset: 0;',
+      '  z-index: 2147483646;',
+      '  background: #fff;',
+      '  cursor: default;',
+      '}',
+      'html.zhihu-moyu-boss, html.zhihu-moyu-boss body {',
+      '  overflow: hidden !important;',
+      '  background: #fff !important;',
+      '}'
+    ].join('\n');
+  }
+
+  function injectStyle() {
+    var el = document.getElementById(STYLE_ID);
+    if (!el) {
+      el = document.createElement('style');
+      el.id = STYLE_ID;
+      (document.head || document.documentElement).appendChild(el);
+    }
+    if (el.textContent !== cssText()) el.textContent = cssText();
+  }
+
+  function applyRootClasses() {
+    var root = document.documentElement;
+    if (!root) return;
+    root.classList.toggle('zhihu-moyu-compact', state.compact && !isSigninPage());
+    root.classList.toggle('zhihu-moyu-signin', isSigninPage());
+    root.classList.toggle('zhihu-moyu-boss', state.boss);
+    root.classList.toggle('zhihu-moyu-img-hide', state.hideImages);
+    if (document.body) {
+      document.body.classList.toggle('zhihu-moyu-compact', state.compact && !isSigninPage());
+    }
+  }
+
+  function ensureBossOverlay() {
+    if (document.getElementById(BOSS_ID) || !document.documentElement) return;
+    var boss = document.createElement('div');
+    boss.id = BOSS_ID;
+    boss.setAttribute('aria-hidden', 'true');
+    (document.body || document.documentElement).appendChild(boss);
+  }
+
+  function applyBossTitle() {
+    if (state.boss) {
+      if (!state.titleSaved) {
+        state.savedTitle = document.title;
+        state.titleSaved = true;
+      }
+      if (document.title !== '文档') document.title = '文档';
+    } else if (state.titleSaved) {
+      document.title = state.savedTitle;
+      state.titleSaved = false;
+    }
+  }
+
+  function normalizeText(text) {
+    return String(text || '').replace(/\s+/g, '').trim();
+  }
+
+  function isStructural(el) {
+    if (!el || el.nodeType !== 1 || !el.matches) return false;
+    return el.matches(
+      'html, body, #root, main, .App-main, .Topstory-container, .Topstory-mainColumn, .TopstoryMain, .Question-mainColumn, .QuestionPage, .Search-container, #SearchMain, .SearchMain, .Post-Main, .Post-NormalMain, .Question-sideColumn, .Topstory-sideColumn, .GlobalSideBar, [data-zhihu-moyu-row], [data-zhihu-moyu-sidebar], [data-zhihu-moyu-hotsearch], .HotSearchCard'
+    );
+  }
+
+  function forceHide(el, reason) {
+    if (!el || el.nodeType !== 1) return;
+    if (el.id === BOSS_ID) return;
+    if (isStructural(el)) return;
+    if (el.classList && el.classList.contains('HotSearchCard')) return;
+    if (el.getAttribute && (el.getAttribute('data-moyu-keep') === '1' || el.getAttribute('data-moyu-path') === '1')) return;
+    if (el.getAttribute && el.getAttribute('data-zhihu-moyu-hotsearch')) return;
+    el.setAttribute(HIDE_ATTR, reason || '1');
+    el.style.setProperty('display', 'none', 'important');
+    el.style.setProperty('visibility', 'hidden', 'important');
+    el.style.setProperty('height', '0', 'important');
+    el.style.setProperty('max-height', '0', 'important');
+    el.style.setProperty('overflow', 'hidden', 'important');
+    el.style.setProperty('margin', '0', 'important');
+    el.style.setProperty('padding', '0', 'important');
+    el.style.setProperty('pointer-events', 'none', 'important');
+  }
+
+  function clearForceHide(el) {
+    if (!el || el.nodeType !== 1) return;
+    el.removeAttribute(HIDE_ATTR);
+    el.style.removeProperty('display');
+    el.style.removeProperty('visibility');
+    el.style.removeProperty('height');
+    el.style.removeProperty('max-height');
+    el.style.removeProperty('overflow');
+    el.style.removeProperty('margin');
+    el.style.removeProperty('padding');
+    el.style.removeProperty('pointer-events');
+  }
+
+  function wrapperContainsMain(el) {
+    if (!el || !el.querySelector) return false;
+    return !!el.querySelector('main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain, .ExploreHomePage-ContentSection');
+  }
+
+  function isHeaderSpacer(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.matches && (el.matches('main, header, .AppHeader, .App-main, .QuestionPage, .Topstory-container, .Search-container'))) return false;
+    if (el.querySelector && el.querySelector('header, .AppHeader, main, input, a, button, img, .Card, .HotSearchCard')) return false;
+    if (normalizeText(el.textContent).length > 0) return false;
+    var cs = window.getComputedStyle(el);
+    var h = el.offsetHeight || parseInt(cs.height, 10) || parseInt(cs.minHeight, 10) || 0;
+    return h >= 40 && h <= 96;
+  }
+
+  function hideTopBars() {
+    var headers = document.querySelectorAll('.AppHeader, header.AppHeader, header[role="banner"]');
+    for (var i = 0; i < headers.length; i++) {
+      var header = headers[i];
+      forceHide(header, 'header');
+      var wrap = header.parentElement;
+      if (wrap && wrap !== document.body && wrap.id !== 'root' && !wrapperContainsMain(wrap)) {
+        var cs = window.getComputedStyle(wrap);
+        var pos = cs.position;
+        var onlyHeader = wrap.children.length <= 3;
+        if ((pos === 'fixed' || pos === 'sticky' || onlyHeader) && !wrapperContainsMain(wrap)) {
+          forceHide(wrap, 'header-wrap');
+        }
+        var afterWrap = wrap.nextElementSibling;
+        if (isHeaderSpacer(afterWrap)) forceHide(afterWrap, 'header-spacer');
+      }
+      var afterHeader = header.nextElementSibling;
+      if (isHeaderSpacer(afterHeader)) forceHide(afterHeader, 'header-spacer');
+    }
+    var holders = document.querySelectorAll('.Sticky--holder');
+    for (var j = 0; j < holders.length; j++) forceHide(holders[j], 'sticky-holder');
+
+    if (document.body) {
+      var pad = parseInt(window.getComputedStyle(document.body).paddingTop, 10) || 0;
+      if (pad >= 32 || document.body.style.paddingTop) {
+        if (!document.body.getAttribute('data-zhihu-moyu-pad')) {
+          document.body.setAttribute('data-zhihu-moyu-pad', document.body.style.paddingTop || '');
+        }
+        document.body.style.setProperty('padding-top', '0', 'important');
+        document.body.style.setProperty('margin-top', '0', 'important');
+      }
+    }
+  }
+
+  function looksLikeWriteComposer(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (isStructural(el)) return false;
+    if (el.closest && el.closest('.QuestionHeader, .AnswerItem, .ContentItem, .SearchResultList, .HotSearchCard, .Question-sideColumn, .Topstory-sideColumn')) return false;
+    // 信息流容器也会带上「分享此刻的想法」文案，不能整栏隐藏
+    if (el.querySelector && el.querySelector('.ContentItem, .TopstoryItem, .HotSearchCard, .Topstory-mainColumn, .Question-mainColumn')) return false;
+    var text = normalizeText(el.textContent);
+    if (!text || text.length > 120) return false;
+    var i;
+    for (i = 0; i < WRITE_PHRASES.length; i++) {
+      if (text.indexOf(WRITE_PHRASES[i]) !== -1) return true;
+    }
+    var hasPost = text.indexOf('发想法') !== -1;
+    var hasAsk = text.indexOf('提问') !== -1;
+    var hasArticle = text.indexOf('写文章') !== -1 || text.indexOf('写回答') !== -1;
+    return hasPost && (hasAsk || hasArticle);
+  }
+
+  function hideWriteBoxes() {
+    var classHits = document.querySelectorAll(
+      '.WriteArea, [class*="WriteArea"], .GlobalWrite, .TopstoryWrite, [class*="TopstoryWrite"], .HomeWrite, [class*="HomeWrite"], .WriteIndex, [class*="WriteIndex"], .Topstory-write'
+    );
+    var i;
+    for (i = 0; i < classHits.length; i++) {
+      if (classHits[i].closest && classHits[i].closest('.QuestionHeader, .AnswerItem')) continue;
+      forceHide(classHits[i], 'write');
+    }
+
+    var placeholders = document.querySelectorAll('input[placeholder], textarea[placeholder], [placeholder]');
+    for (i = 0; i < placeholders.length; i++) {
+      var ph = placeholders[i].getAttribute('placeholder') || '';
+      if (/想法/.test(ph) && placeholders[i].closest) {
+        var inFeedHead = placeholders[i].closest('.Topstory-mainColumn, .Topstory-container, .TopstoryMain, .WriteArea, [class*="WriteArea"]');
+        if (!inFeedHead) continue;
+        if (placeholders[i].closest('.AppHeader, header, .SearchBar')) continue;
+        var box = placeholders[i].closest('.WriteArea, [class*="WriteArea"], .Card, [class*="WriteIndex"]') || placeholders[i];
+        if (box.closest && box.closest('.ContentItem, .AnswerItem')) continue;
+        forceHide(box, 'write');
+      }
+    }
+
+    var roots = document.querySelectorAll('.Topstory-mainColumn, .TopstoryMain, .Topstory-container');
+    for (i = 0; i < roots.length; i++) {
+      var root = roots[i];
+      var kids = root.children;
+      var limit = Math.min(kids.length, 6);
+      var k;
+      for (k = 0; k < limit; k++) {
+        var kid = kids[k];
+        if (looksLikeWriteComposer(kid)) {
+          forceHide(kid, 'write');
+          continue;
+        }
+        var inner = kid.querySelector && kid.querySelector('.Card, [class*="Write"], button');
+        if (inner && looksLikeWriteComposer(kid)) forceHide(kid, 'write');
+        else if (looksLikeWriteComposer(inner)) {
+          var card = inner.closest('.Card, [class*="WriteArea"]') || kid;
+          if (!(card.closest && card.closest('.ContentItem, .AnswerItem'))) forceHide(card, 'write');
+        }
+      }
+    }
+  }
+
+  var SIDEBAR_ROOT_SEL = [
+    '.GlobalSideBar',
+    '.Topstory-sideColumn',
+    '.Question-sideColumn',
+    '.Post-SideColumn',
+    '.Profile-sideColumn',
+    '.SearchSideBar',
+    '.RecentViewed-side',
+    '.RecentViewed-sideColumn',
+    '[data-za-detail-view-path-module="RightSideBar"]',
+    '[class*="sideColumn"]',
+    '[class*="SideColumn"]',
+    '[data-zhihu-moyu-sidebar]',
+    '[data-moyu-sidebar]'
+  ].join(',');
+
+  var MAIN_COL_SEL = '.Topstory-mainColumn, .TopstoryMain, .Question-mainColumn, #SearchMain, .SearchMain, .Post-Main, .Post-NormalMain';
+
+  var OTHER_MODULE_TITLES = [
+    '创作中心', '知乎学堂', '知乎直答', '知乎直达', '知乎指南', '返回顶部',
+    '我的收藏', '关注的问题', '我的邀请', '相关问题', '相关推荐', '关于作者',
+    '推荐关注', '盐选作者', '盐选专栏', '盐选', '付费咨询', '下载知乎客户端',
+    '分类圆桌', '更多分类', '帮助中心', '举报中心', '知乎协议', '刘看山',
+    '应用', '咨询'
+  ];
+
+  function isMainColumn(el) {
+    return !!(el && el.nodeType === 1 && el.matches && el.matches(MAIN_COL_SEL));
+  }
+
+  function isSearchBarLike(el) {
+    if (!el || !el.className || !el.className.toString) return false;
+    var cls = el.className.toString();
+    return /SearchBar/.test(cls) && !/SideBar/.test(cls);
+  }
+
+  function isLikelySidebarRoot(el) {
+    if (!el || el.nodeType !== 1 || !el.matches) return false;
+    if (isMainColumn(el) || isSearchBarLike(el)) return false;
+    if (el.closest && el.closest('.AppHeader, header[role="banner"], ' + MAIN_COL_SEL)) return false;
+    if (el.matches(SIDEBAR_ROOT_SEL)) return true;
+    var cls = (el.className && el.className.toString) ? el.className.toString() : '';
+    if (/(?:^|\s)(?:Global)?SideBar(?:\s|$)/.test(cls) || /(?:sideColumn|SideColumn|SideBar)/.test(cls)) {
+      return !/SearchBar/.test(cls);
+    }
+    return false;
+  }
+
+  function outermost(nodes) {
+    var list = [];
+    var i, j, el, other, contained;
+    for (i = 0; i < nodes.length; i++) {
+      el = nodes[i];
+      if (!el) continue;
+      contained = false;
+      for (j = 0; j < nodes.length; j++) {
+        other = nodes[j];
+        if (other && other !== el && other.contains(el)) {
+          contained = true;
+          break;
+        }
+      }
+      if (!contained) list.push(el);
+    }
+    return list;
+  }
+
+  function looksLikeSidebarColumn(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (isLikelySidebarRoot(el)) return true;
+    if (el.getAttribute && el.getAttribute('data-za-detail-view-path-module') === 'RightSideBar') return true;
+    if (el.querySelector && el.querySelector('.HotSearchCard, [class*="HotSearch"], .AppBanner')) return true;
+    var text = el.textContent || '';
+    if (text.indexOf('大家都在搜') !== -1) return true;
+    if (text.indexOf('创作中心') !== -1 || text.indexOf('相关问题') !== -1 || text.indexOf('相关推荐') !== -1 || text.indexOf('关于作者') !== -1) return true;
+    return false;
+  }
+
+  function getSidebarRoots() {
+    var found = [];
+    var seen = new Set();
+    function add(el) {
+      if (!el || el.nodeType !== 1 || seen.has(el)) return;
+      if (el.id === 'root' || el === document.body || el === document.documentElement) return;
+      if (isMainColumn(el) || isSearchBarLike(el)) return;
+      if (el.closest && el.closest('.AppHeader, header[role="banner"]')) return;
+      seen.add(el);
+      found.push(el);
+    }
+
+    var nodes = document.querySelectorAll(SIDEBAR_ROOT_SEL);
+    var i;
+    for (i = 0; i < nodes.length; i++) add(nodes[i]);
+
+    var sides = document.querySelectorAll('[class*="SideBar"]');
+    for (i = 0; i < sides.length; i++) {
+      if (!isSearchBarLike(sides[i])) add(sides[i]);
+    }
+
+    var mains = document.querySelectorAll(MAIN_COL_SEL);
+    for (i = 0; i < mains.length; i++) {
+      var parent = mains[i].parentElement;
+      if (!parent) continue;
+      var kids = parent.children;
+      var k;
+      for (k = 0; k < kids.length; k++) {
+        var kid = kids[k];
+        if (kid === mains[i] || isMainColumn(kid)) continue;
+        if (kid.matches && kid.matches('header, footer, script, style, link, .QuestionHeader, .PageHeader, .AppHeader, nav')) continue;
+        if (!looksLikeSidebarColumn(kid)) continue;
+        add(kid);
+      }
+    }
+    return outermost(found);
+  }
+
+  function sidebarRootOf(el) {
+    if (!el) return null;
+    var node = el;
+    var fallback = null;
+    while (node && node !== document.body) {
+      if (isLikelySidebarRoot(node)) fallback = node;
+      if ((node.parentElement && isMainColumn(node.nextElementSibling)) || (node.parentElement && isMainColumn(node.previousElementSibling))) {
+        return isLikelySidebarRoot(node) ? node : (fallback || node);
+      }
+      var p = node.parentElement;
+      if (p) {
+        var sibs = p.children;
+        var s;
+        for (s = 0; s < sibs.length; s++) {
+          if (sibs[s] !== node && isMainColumn(sibs[s])) return fallback || node;
+        }
+      }
+      node = node.parentElement;
+    }
+    if (fallback) return fallback;
+    var roots = getSidebarRoots();
+    for (var i = 0; i < roots.length; i++) {
+      if (roots[i].contains(el)) return roots[i];
+    }
+    return null;
+  }
+
+  function isModuleTitleText(text) {
+    var t = normalizeText(text);
+    if (!t || t.length > 24) return '';
+    if (t === '大家都在搜') return 'hot';
+    for (var i = 0; i < OTHER_MODULE_TITLES.length; i++) {
+      if (t === OTHER_MODULE_TITLES[i]) return 'other';
+    }
+    return '';
+  }
+
+  function elementOwnOrShortText(el) {
+    if (!el) return '';
+    var t = normalizeText(el.textContent);
+    if (t.length <= 24) return t;
+    var own = '';
+    var child = el.firstChild;
+    while (child) {
+      if (child.nodeType === 3) own += child.nodeValue;
+      child = child.nextSibling;
+    }
+    return normalizeText(own);
+  }
+
+  function hasOtherModuleTitle(scope, titleEl) {
+    if (!scope || !scope.querySelectorAll) return false;
+    var els = scope.querySelectorAll('h1,h2,h3,h4,h5,h6,a,button,div,span,strong,p,li,[role="heading"],[class*="title"],[class*="Title"],[class*="header"],[class*="Header"]');
+    var i;
+    for (i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (titleEl && (el === titleEl || (titleEl.contains && titleEl.contains(el)))) continue;
+      if (isModuleTitleText(elementOwnOrShortText(el)) === 'other') return true;
+      if (isModuleTitleText(normalizeText(el.textContent)) === 'other' && normalizeText(el.textContent).length <= 24) return true;
+    }
+    return false;
+  }
+
+  function findHotSearchTitles(root) {
+    root = root || document;
+    var titles = [];
+    var seen = new Set();
+    function add(el) {
+      if (!el || el.nodeType !== 1 || seen.has(el)) return;
+      if (el.closest && el.closest('.AppHeader, header[role="banner"], .ContentItem, .AnswerItem, .WriteArea')) return;
+      seen.add(el);
+      titles.push(el);
+    }
+
+    try {
+      if (typeof document.evaluate === 'function') {
+        var snap = document.evaluate(
+          ".//*[text()[normalize-space()='大家都在搜']]",
+          root.nodeType ? root : document,
+          null,
+          XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,
+          null
+        );
+        var i;
+        for (i = 0; i < snap.snapshotLength; i++) add(snap.snapshotItem(i));
+      }
+    } catch (e) { /* ignore xpath errors */ }
+
+    if (!titles.length) {
+      var nodes = (root.querySelectorAll ? root : document).querySelectorAll(
+        '.HotSearchCard-title, [class*="HotSearchCard-title"], h1, h2, h3, h4, h5, h6, [role="heading"]'
+      );
+      var j;
+      for (j = 0; j < nodes.length; j++) {
+        if (normalizeText(nodes[j].textContent) === '大家都在搜') add(nodes[j]);
+      }
+    }
+    return titles;
+  }
+
+  function isHotSearchCard(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.classList && el.classList.contains('HotSearchCard')) return true;
+    var cls = (el.className && el.className.toString) ? el.className.toString() : '';
+    return /(?:^|\s)HotSearchCard(?:\s|$)/.test(cls);
+  }
+
+  function cardFromTitle(el) {
+    if (!el) return null;
+    return el.closest('.HotSearchCard, .Card, section, [class*="HotSearch"]') || el.parentElement;
+  }
+
+  function findHotSearchCards(root) {
+    var titles = findHotSearchTitles(root || document);
+    var found = [];
+    var seen = new Set();
+    var i;
+    for (i = 0; i < titles.length; i++) {
+      var card = locateKeepModule(titles[i]) || cardFromTitle(titles[i]);
+      if (card && !seen.has(card)) {
+        seen.add(card);
+        found.push(card);
+      }
+    }
+    return found;
+  }
+
+  function startsWithOtherModule(el) {
+    if (!el) return false;
+    if (isModuleTitleText(elementOwnOrShortText(el)) === 'other') return true;
+    if (isModuleTitleText(normalizeText(el.textContent)) === 'other' && normalizeText(el.textContent).length <= 24) return true;
+    var first = el.firstElementChild;
+    var steps = 0;
+    while (first && steps < 3) {
+      if (isModuleTitleText(elementOwnOrShortText(first)) === 'other') return true;
+      first = first.firstElementChild;
+      steps += 1;
+    }
+    return false;
+  }
+
+  function locateKeepModule(titleEl) {
+    if (!titleEl) return null;
+    var root = sidebarRootOf(titleEl);
+    var keep = titleEl;
+    var node = titleEl.parentElement;
+    while (node && node !== document.body && node !== document.documentElement) {
+      if (root && node === root) break;
+      if (isMainColumn(node) || (node.id === 'root') || (node.tagName === 'MAIN')) break;
+      if (hasOtherModuleTitle(node, titleEl)) break;
+      keep = node;
+      node = node.parentElement;
+    }
+    return keep;
+  }
+
+  function expandKeepNodes(titleEl, keep) {
+    var nodes = [keep];
+    if (keep !== titleEl && keep.contains && keep.contains(titleEl) && !hasOtherModuleTitle(keep, titleEl)) {
+      return nodes;
+    }
+    var start = (keep === titleEl || (keep.contains && keep.contains(titleEl))) ? keep : titleEl;
+    var sib = start.nextElementSibling;
+    while (sib) {
+      if (startsWithOtherModule(sib)) break;
+      if (hasOtherModuleTitle(sib, titleEl) && isModuleTitleText(elementOwnOrShortText(sib)) !== 'hot') break;
+      nodes.push(sib);
+      sib = sib.nextElementSibling;
+    }
+    return nodes;
+  }
+
+  function clearSidebarMarks() {
+    var old = document.querySelectorAll('[data-moyu-keep], [data-moyu-path], [data-moyu-sidebar], [data-zhihu-moyu-sidebar], [data-zhihu-moyu-hotsearch]');
+    var i;
+    for (i = 0; i < old.length; i++) {
+      old[i].removeAttribute('data-moyu-keep');
+      old[i].removeAttribute('data-moyu-path');
+      old[i].removeAttribute('data-moyu-sidebar');
+      old[i].removeAttribute('data-zhihu-moyu-sidebar');
+      old[i].removeAttribute('data-zhihu-moyu-hotsearch');
+    }
+    var hidden = document.querySelectorAll('[' + HIDE_ATTR + '="sidebar"]');
+    for (i = 0; i < hidden.length; i++) clearForceHide(hidden[i]);
+  }
+
+  function markPath(keepNode, root) {
+    var node = keepNode;
+    while (node && node !== document.body) {
+      if (node === keepNode) node.setAttribute('data-moyu-keep', '1');
+      node.setAttribute('data-moyu-path', '1');
+      if (node === root) break;
+      node = node.parentElement;
+    }
+  }
+
+  function hideUnmarkedSiblings(root) {
+    if (!root) return;
+    var stack = [root];
+    while (stack.length) {
+      var cur = stack.pop();
+      var kids = cur.children;
+      var i;
+      for (i = 0; i < kids.length; i++) {
+        var kid = kids[i];
+        if (kid.getAttribute('data-moyu-keep') === '1') continue;
+        if (kid.getAttribute('data-moyu-path') === '1') {
+          stack.push(kid);
+          continue;
+        }
+        forceHide(kid, 'sidebar');
+      }
+    }
+  }
+
+  function enableSticky(el) {
+    if (!el) return;
+    el.style.setProperty('position', 'sticky', 'important');
+    el.style.setProperty('top', '12px', 'important');
+    el.style.setProperty('z-index', '4', 'important');
+    el.style.setProperty('align-self', 'flex-start', 'important');
+    el.style.setProperty('overflow', 'visible', 'important');
+    el.setAttribute('data-zhihu-moyu-sticky', '1');
+    var node = el.parentElement;
+    var steps = 0;
+    while (node && steps < 8 && node !== document.body) {
+      var cs = window.getComputedStyle(node);
+      if (cs.overflow === 'hidden' || cs.overflowY === 'hidden' || cs.overflowX === 'hidden') {
+        node.style.setProperty('overflow', 'visible', 'important');
+        node.setAttribute('data-zhihu-moyu-overflow', '1');
+      }
+      node = node.parentElement;
+      steps += 1;
+    }
+  }
+
+  function layoutRow(main, side) {
+    if (!main || !side || !main.parentElement) return;
+    if (main.parentElement === side.parentElement) {
+      main.parentElement.setAttribute('data-zhihu-moyu-row', '1');
+    }
+  }
+
+  function hideWholeSidebarContent(root) {
+    if (!root) return;
+    root.setAttribute('data-moyu-sidebar', '1');
+    root.setAttribute('data-zhihu-moyu-sidebar', '1');
+    var kids = root.children;
+    var i;
+    for (i = 0; i < kids.length; i++) forceHide(kids[i], 'sidebar');
+  }
+
+  function keepHotSearchInSidebar() {
+    clearSidebarMarks();
+
+    var titles = findHotSearchTitles(document);
+    var usedRoots = new Set();
+    var i;
+
+    // 若上一版曾把卡片移到正文上方的宿主，先尝试放回右栏
+    var staleHost = document.getElementById('zhihu-moyu-hotsearch');
+    if (staleHost) {
+      var moved = staleHost.querySelector('.HotSearchCard, [data-moyu-keep]');
+      var oldSide = document.querySelector(SIDEBAR_ROOT_SEL);
+      if (moved && oldSide) oldSide.appendChild(moved);
+      if (staleHost.parentElement && !staleHost.querySelector('.HotSearchCard')) {
+        staleHost.parentElement.removeChild(staleHost);
+      }
+    }
+
+    for (i = 0; i < titles.length; i++) {
+      var titleEl = titles[i];
+      var keep = locateKeepModule(titleEl);
+      if (!keep) continue;
+      var root = sidebarRootOf(titleEl) || sidebarRootOf(keep);
+      var keepNodes = expandKeepNodes(titleEl, keep);
+      var k;
+      for (k = 0; k < keepNodes.length; k++) {
+        keepNodes[k].setAttribute('data-moyu-keep', '1');
+        keepNodes[k].setAttribute('data-zhihu-moyu-hotsearch', '1');
+        markPath(keepNodes[k], root || keepNodes[k]);
+      }
+      if (root) {
+        root.setAttribute('data-moyu-sidebar', '1');
+        root.setAttribute('data-zhihu-moyu-sidebar', '1');
+        usedRoots.add(root);
+        hideUnmarkedSiblings(root);
+        if (root) {
+          root.style.setProperty('overflow', 'visible', 'important');
+          root.setAttribute('data-zhihu-moyu-overflow', '1');
+        }
+        enableSticky(keep);
+        var main = document.querySelector(MAIN_COL_SEL);
+        layoutRow(main, root);
+      } else {
+        enableSticky(keep);
+      }
+    }
+
+    var roots = getSidebarRoots();
+    for (i = 0; i < roots.length; i++) {
+      if (usedRoots.has(roots[i])) continue;
+      if (roots[i].querySelector && roots[i].querySelector('[data-moyu-keep]')) continue;
+      hideWholeSidebarContent(roots[i]);
+      var mainCol = document.querySelector(MAIN_COL_SEL);
+      layoutRow(mainCol, roots[i]);
+    }
+  }
+
+  function closeLoginModals() {
+    if (!state.compact || isSigninPage()) return;
+    var wrappers = document.querySelectorAll('.Modal-wrapper, .Modal');
+    for (var i = 0; i < wrappers.length; i++) {
+      var el = wrappers[i];
+      if (!el.querySelector('.SignContainer, .SignFlow, .Login-content')) continue;
+      var closeBtn = el.querySelector('.Modal-closeButton, .SignFlowQRImage-closeButton');
+      if (closeBtn && closeBtn.click) {
+        try { closeBtn.click(); } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
+  function restoreHidden() {
+    var marked = document.querySelectorAll('[' + HIDE_ATTR + ']');
+    for (var i = 0; i < marked.length; i++) clearForceHide(marked[i]);
+
+    var sticky = document.querySelectorAll('[data-zhihu-moyu-sticky]');
+    for (var s = 0; s < sticky.length; s++) {
+      sticky[s].style.removeProperty('position');
+      sticky[s].style.removeProperty('top');
+      sticky[s].style.removeProperty('z-index');
+      sticky[s].style.removeProperty('align-self');
+      sticky[s].removeAttribute('data-zhihu-moyu-sticky');
+    }
+
+    var overflows = document.querySelectorAll('[data-zhihu-moyu-overflow]');
+    for (var o = 0; o < overflows.length; o++) {
+      overflows[o].style.removeProperty('overflow');
+      overflows[o].removeAttribute('data-zhihu-moyu-overflow');
+    }
+
+    var rows = document.querySelectorAll('[data-zhihu-moyu-row]');
+    for (var r = 0; r < rows.length; r++) rows[r].removeAttribute('data-zhihu-moyu-row');
+
+    var sides = document.querySelectorAll('[data-zhihu-moyu-sidebar], [data-zhihu-moyu-hotsearch], [data-moyu-keep], [data-moyu-path], [data-moyu-sidebar]');
+    for (var d = 0; d < sides.length; d++) {
+      sides[d].removeAttribute('data-zhihu-moyu-sidebar');
+      sides[d].removeAttribute('data-zhihu-moyu-hotsearch');
+      sides[d].removeAttribute('data-moyu-keep');
+      sides[d].removeAttribute('data-moyu-path');
+      sides[d].removeAttribute('data-moyu-sidebar');
+    }
+
+    if (document.body && document.body.hasAttribute('data-zhihu-moyu-pad')) {
+      var prev = document.body.getAttribute('data-zhihu-moyu-pad') || '';
+      document.body.style.removeProperty('padding-top');
+      document.body.style.removeProperty('margin-top');
+      if (prev) document.body.style.paddingTop = prev;
+      document.body.removeAttribute('data-zhihu-moyu-pad');
+    }
+  }
+
+  function patrol() {
+    applyRootClasses();
+    applyBossTitle();
+    ensureBossOverlay();
+    if (state.compact && !isSigninPage()) {
+      hideTopBars();
+      hideWriteBoxes();
+      keepHotSearchInSidebar();
+      closeLoginModals();
+    } else if (!state.compact || isSigninPage()) {
+      restoreHidden();
+    }
+  }
+
+  function schedulePatrol() {
+    if (state.scheduled) return;
+    state.scheduled = true;
+    var run = function () {
+      state.scheduled = false;
+      patrol();
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+    else setTimeout(run, 16);
+  }
+
+  function setCompact(on) {
+    saveSetting('compact', !!on);
+    if (!state.compact) restoreHidden();
+    patrol();
+  }
+
+  function setBoss(on) {
+    saveSetting('boss', !!on);
+    ensureBossOverlay();
+    applyRootClasses();
+    applyBossTitle();
+  }
+
+  function toggleHideImages() {
+    saveSetting('hideImages', !state.hideImages);
+    applyRootClasses();
+    return state.hideImages;
+  }
+
+  function onKeydown(event) {
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      var key = event.key || '';
+      if (key === 'z' || key === 'Z') {
+        event.preventDefault();
+        setBoss(!state.boss);
+        return;
+      }
+      if (key === 'x' || key === 'X') {
+        event.preventDefault();
+        setCompact(!state.compact);
+        return;
+      }
+    }
+    if (event.key === 'Escape' || event.key === 'Esc') {
+      var now = Date.now();
+      if (now - state.lastEsc <= ESC_WINDOW_MS) {
+        state.lastEsc = 0;
+        event.preventDefault();
+        setBoss(!state.boss);
+      } else {
+        state.lastEsc = now;
+      }
+    }
+  }
+
+  function hookHistory() {
+    var names = ['pushState', 'replaceState'];
+    for (var i = 0; i < names.length; i++) {
+      (function (name) {
+        var original = history[name];
+        if (typeof original !== 'function') return;
+        history[name] = function () {
+          var result = original.apply(this, arguments);
+          schedulePatrol();
+          return result;
+        };
+      })(names[i]);
+    }
+    window.addEventListener('popstate', schedulePatrol);
+  }
+
+  function startObserver() {
+    var target = document.body || document.documentElement;
+    if (!target || typeof MutationObserver !== 'function') return;
+    var observer = new MutationObserver(function () {
+      schedulePatrol();
+    });
+    observer.observe(target, { childList: true, subtree: true });
+  }
+
+  function registerMenu() {
+    if (typeof GM_registerMenuCommand !== 'function') return;
+    try {
+      GM_registerMenuCommand('切换精简模式（Alt+X）', function () {
+        setCompact(!state.compact);
+      });
+      GM_registerMenuCommand('老板键隐藏/恢复页面（Alt+Z 或连按 Esc）', function () {
+        setBoss(!state.boss);
+      });
+      GM_registerMenuCommand('隐藏/显示正文图片（当前：' + (state.hideImages ? '已隐藏' : '显示') + '）', function () {
+        toggleHideImages();
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  function bootstrap() {
+    loadSettings();
+    injectStyle();
+    applyRootClasses();
+    hookHistory();
+    document.addEventListener('keydown', onKeydown, true);
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', function () {
+        patrol();
+        startObserver();
+      }, { once: true });
+    } else {
+      patrol();
+      startObserver();
+    }
+    setTimeout(patrol, 300);
+    setTimeout(patrol, 1200);
+    registerMenu();
+  }
+
+  window.__zhihuMoyu = {
+    version: '1.1.2',
+    getState: function () {
+      return { compact: state.compact, boss: state.boss, hideImages: state.hideImages };
+    },
+    setCompact: setCompact,
+    setBoss: setBoss,
+    toggleHideImages: toggleHideImages,
+    findHotSearchCards: findHotSearchCards,
+    patrol: patrol,
+    BOSS_ID: BOSS_ID
+  };
+
+  bootstrap();
+})();
