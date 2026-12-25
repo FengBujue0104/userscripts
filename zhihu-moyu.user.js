@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         知乎摸鱼阅读
 // @namespace    zhihu-moyu
-// @version      1.1.2
+// @version      1.2.1
 // @updateURL    https://scripts.fengbujue.com/misc/zhihu-moyu.meta.js
 // @downloadURL  https://scripts.fengbujue.com/misc/zhihu-moyu.user.js
-// @description  只保留「大家都在搜」和中间正文，隐藏顶栏与发想法框，热搜固定在右侧。Alt+Z 或连按两下 Esc 为老板键，Alt+X 切换精简模式。
+// @description  新标签页标题与中性图标、低饱和控件、图片按需展开。保留正文与热搜，Alt+Z/双 Esc 老板键，Alt+X 切换精简模式。
 // @author       Cid Cheung
 // @license      MIT
-// @match        *://www.zhihu.com/*
-// @match        *://zhuanlan.zhihu.com/*
+// @match        *://zhihu.com/*
+// @match        *://*.zhihu.com/*
 // @run-at       document-start
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -17,13 +17,15 @@
 // ==/UserScript==
 
 /*
- * 知乎摸鱼阅读 1.1.2
+ * 知乎摸鱼阅读 1.2.1
  *
- * 精简模式（默认开启）：保持知乎原色原图，隐藏整条顶栏和首页「发想法」创作框，
+ * 精简模式（默认开启）：使用中性标签、低饱和控件和可点击展开的图片，隐藏整条顶栏和首页「发想法」创作框，
  * 侧栏只留「大家都在搜」并在右侧原位常驻（滚动时 sticky），正文居中。
- * 老板键会用一张空白「文档」遮住整个页面，标题也会换成「文档」。
+ * 老板键会用一张空白「文档」遮住整个页面，标题与图标保持「新标签页」。
  * 本脚本不发起任何网络请求，也不读取或上传账号数据。
  *
+ * 1.2.1：用低饱和蓝灰色代替全灰，控件去色不再叠加，正文保持原色。
+ * 1.2.0：全域标签伪装、灰度控件、逐张图片展开，保留旧布局/快捷键。
  * 1.1.2：脚本头加入 scripts.fengbujue.com 的更新地址（@updateURL / @downloadURL），功能不变。
  * 1.1.1：右栏改为白名单路径隐藏，避免 Sticky/Card 包裹层把其他模块一起放行。
  * 1.1.0：去掉灰色配色与图片灰度；整条顶栏与发想法框隐藏并清掉占位高度；
@@ -37,6 +39,16 @@
   var BOSS_ID = 'zhihu-moyu-boss';
   var HIDE_ATTR = 'data-zhihu-moyu-hide';
   var ESC_WINDOW_MS = 500;
+  var TAB_TITLE = '新标签页';
+  var ICON_ID = 'zhihu-moyu-tab-icon';
+  var ICON_URI = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="6" y="4" width="20" height="24" rx="2" fill="#fff" stroke="#888" stroke-width="2"/><path d="M10 10h12M10 15h12M10 20h8" stroke="#aaa" stroke-width="2"/></svg>');
+  var MEDIA_ATTR = 'data-zhihu-moyu-media';
+  var MEDIA_SELECTOR = 'picture, img:not(picture img), video';
+  var mediaButtons = new Map();
+  var iconRels = new Map();
+  var headObserver;
+  var lastMediaLocation = location.href;
+
   var WRITE_PHRASES = [
     '分享此刻的想法',
     '分享你的想法',
@@ -47,7 +59,7 @@
   var DEFAULTS = {
     compact: true,
     boss: false,
-    hideImages: false
+    hideImages: true
   };
 
   var state = {
@@ -84,17 +96,13 @@
   function loadSettings() {
     state.compact = storageGet('compact', DEFAULTS.compact) !== false;
     state.boss = storageGet('boss', DEFAULTS.boss) === true;
-    // 1.0.0 曾用 images = gray|hide|show，灰度已取消，只保留隐藏开关
-    if (storageGet('hideImages', null) != null) {
-      state.hideImages = storageGet('hideImages', false) === true;
-    } else {
-      state.hideImages = storageGet('images', 'show') === 'hide';
-    }
+    // 1.2.0 的逐图折叠默认打开；旧版的全局隐藏开关独立迁移。
+    state.hideImages = storageGet('hideImagesV2', DEFAULTS.hideImages) !== false;
   }
 
   function saveSetting(key, value) {
     state[key] = value;
-    storageSet(key, value);
+    storageSet(key === 'hideImages' ? 'hideImagesV2' : key, value);
   }
 
   function isSigninPage() {
@@ -104,7 +112,7 @@
 
   function cssText() {
     return [
-      '/* 精简模式不改配色，只隐藏控件并调整布局 */',
+      '/* 精简模式布局 */',
       'html.zhihu-moyu-compact {',
       '  scroll-padding-top: 0 !important;',
       '}',
@@ -120,12 +128,12 @@
       'html.zhihu-moyu-compact .Sticky.AppHeader,',
       'html.zhihu-moyu-compact .AppHeader-inner,',
       'html.zhihu-moyu-compact .Sticky--holder,',
-      'html.zhihu-moyu-compact div:has(> header.AppHeader),',
-      'html.zhihu-moyu-compact div:has(> header[role="banner"]),',
-      'html.zhihu-moyu-compact div:has(> .AppHeader),',
+      'html.zhihu-moyu-compact div:not(#root):not(:has(main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain)):has(> header.AppHeader),',
+      'html.zhihu-moyu-compact div:not(#root):not(:has(main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain)):has(> header[role="banner"]),',
+      'html.zhihu-moyu-compact div:not(#root):not(:has(main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain)):has(> .AppHeader),',
       'html.zhihu-moyu-compact header.AppHeader + div:empty,',
-      'html.zhihu-moyu-compact div:has(> header.AppHeader) + div:empty,',
-      'html.zhihu-moyu-compact div:has(> .AppHeader) + div:empty {',
+      'html.zhihu-moyu-compact div:not(#root):not(:has(main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain)):has(> header.AppHeader) + div:empty,',
+      'html.zhihu-moyu-compact div:not(#root):not(:has(main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain)):has(> .AppHeader) + div:empty {',
       '  display: none !important;',
       '  visibility: hidden !important;',
       '  height: 0 !important;',
@@ -282,19 +290,29 @@
       'html.zhihu-moyu-compact .PageHeader:not(:has(.SearchTabs)) { display: none !important; }',
       'html.zhihu-moyu-compact .PageHeader:has(.SearchTabs) { top: 0 !important; }',
 
-      '/* 可选：隐藏正文图片，默认关闭，不改颜色 */',
-      'html.zhihu-moyu-img-hide .RichText img,',
-      'html.zhihu-moyu-img-hide .RichContent img,',
-      'html.zhihu-moyu-img-hide .ContentItem img,',
-      'html.zhihu-moyu-img-hide .TopstoryItem img,',
-      'html.zhihu-moyu-img-hide .Post-content img,',
-      'html.zhihu-moyu-img-hide .TitleImage,',
-      'html.zhihu-moyu-img-hide .TitleImage img,',
-      'html.zhihu-moyu-img-hide video,',
-      'html.zhihu-moyu-img-hide .GifPlayer,',
-      'html.zhihu-moyu-img-hide .ZVideoItem {',
-      '  display: none !important;',
+      '/* 低饱和主题：仅处理控件，不给整栏/正文叠加滤镜；同一控件只处理外层 */',
+      'html.zhihu-moyu-compact :is(button, .Button, [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="menuitem"], input, select, textarea, a:not(:has(img, picture, video)), svg, .VoteButton, .Tag, .Badge):not(:is(button, .Button, [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="menuitem"], a:not(:has(img, picture, video)), .VoteButton, .Tag, .Badge) *) {',
+      '  filter: saturate(0.35) !important;',
+      '  accent-color: #7890a3 !important;',
       '}',
+      'html.zhihu-moyu-compact :is(.VoteButton--up, .VoteButton--down):not([aria-pressed="true"]):not(.is-active) {',
+      '  background-color: #edf2f7 !important; color: #4c6884 !important;',
+      '}',
+      'html.zhihu-moyu-compact :is(.VoteButton--up, .VoteButton--down):not([aria-pressed="true"]):not(.is-active):hover { background-color: #dfe8f0 !important; }',
+      'html.zhihu-moyu-compact :is(.VoteButton--up, .VoteButton--down):is([aria-pressed="true"], .is-active) {',
+      '  background-color: #56738f !important; color: #fff !important;',
+      '}',
+      '/* 在 DOM 扫描前即折叠媒体，避免首屏闪现；不修改 src/srcset 或懒加载属性 */',
+      'html.zhihu-moyu-img-hide :is(picture, img:not(picture img), video):not([' + MEDIA_ATTR + '="open"]) { display:none !important; }',
+      'html:not(.zhihu-moyu-img-hide) .zhihu-moyu-media-toggle { display:none !important; }',
+      '.zhihu-moyu-media-toggle {',
+      '  display: inline-flex !important; align-items: center; justify-content: center;',
+      '  font: 12px/1.5 sans-serif !important; color: #52667a !important; background: #f1f4f7 !important;',
+      '  border: 1px solid #c9d3de !important; border-radius: 3px; padding: 2px 7px !important;',
+      '  min-height: 20px; max-width: 100%; box-sizing: border-box; cursor: pointer; margin: 2px 4px 2px 0;',
+      '  vertical-align: middle; text-decoration: none !important;',
+      '}',
+      '.zhihu-moyu-media-toggle:focus-visible { outline: 2px solid #777; outline-offset: 2px; }',
 
       '/* 老板键：空白文档遮罩 */',
       '#' + BOSS_ID + ' { display: none; }',
@@ -329,7 +347,7 @@
     root.classList.toggle('zhihu-moyu-compact', state.compact && !isSigninPage());
     root.classList.toggle('zhihu-moyu-signin', isSigninPage());
     root.classList.toggle('zhihu-moyu-boss', state.boss);
-    root.classList.toggle('zhihu-moyu-img-hide', state.hideImages);
+    root.classList.toggle('zhihu-moyu-img-hide', state.compact && !isSigninPage() && state.hideImages);
     if (document.body) {
       document.body.classList.toggle('zhihu-moyu-compact', state.compact && !isSigninPage());
     }
@@ -344,16 +362,106 @@
   }
 
   function applyBossTitle() {
-    if (state.boss) {
-      if (!state.titleSaved) {
-        state.savedTitle = document.title;
-        state.titleSaved = true;
+    // 即使使用独立世界，站点异步更新标题和 favicon 也会被重新覆盖。
+    var masked = state.compact || state.boss;
+    if (!document.head) return;
+    if (masked) {
+      // 等待原生 title 节点，避免 document-start 创建第二个 title。
+      if (document.head.querySelector('title') || document.readyState !== 'loading') {
+        if (!state.titleSaved || document.title !== TAB_TITLE) {
+          state.savedTitle = document.title;
+          state.titleSaved = true;
+        }
+        if (document.title !== TAB_TITLE) document.title = TAB_TITLE;
       }
-      if (document.title !== '文档') document.title = '文档';
-    } else if (state.titleSaved) {
-      document.title = state.savedTitle;
-      state.titleSaved = false;
+      document.head.querySelectorAll('link[rel~="icon"], link[rel="apple-touch-icon"], link[rel="mask-icon"]').forEach(function (link) {
+        if (link.id === ICON_ID) return;
+        iconRels.set(link, link.getAttribute('rel'));
+        link.setAttribute('rel', 'zhihu-moyu-original-icon');
+      });
+      var icon = document.getElementById(ICON_ID);
+      if (!icon) {
+        icon = document.createElement('link');
+        icon.id = ICON_ID;
+        icon.rel = 'icon';
+        icon.type = 'image/svg+xml';
+        icon.href = ICON_URI;
+        document.head.appendChild(icon);
+      }
+      if (icon.rel !== 'icon') icon.rel = 'icon';
+      if (icon.getAttribute('href') !== ICON_URI) icon.setAttribute('href', ICON_URI);
+      iconRels.forEach(function (_, link) { if (!link.isConnected) iconRels.delete(link); });
+    } else {
+      if (state.titleSaved) {
+        if (document.title === TAB_TITLE) document.title = state.savedTitle;
+        state.titleSaved = false;
+      }
+      var ownIcon = document.getElementById(ICON_ID);
+      if (ownIcon) ownIcon.remove();
+      iconRels.forEach(function (rel, link) {
+        if (link.isConnected && link.getAttribute('rel') === 'zhihu-moyu-original-icon') link.setAttribute('rel', rel);
+      });
+      iconRels.clear();
     }
+  }
+
+  function watchHead() {
+    if (!document.head || headObserver) return false;
+    applyBossTitle();
+    headObserver = new MutationObserver(applyBossTitle);
+    headObserver.observe(document.head, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['rel', 'href'] });
+    return true;
+  }
+
+  function syncMedia() {
+    if (!document.body) return;
+    var enabled = state.compact && !isSigninPage() && state.hideImages;
+    // SPA 进入另一篇内容时，即使站点复用了图片节点，也重新折叠。
+    if (lastMediaLocation !== location.href) {
+      lastMediaLocation = location.href;
+      mediaButtons.forEach(function (control, media) {
+        control.remove();
+        media.removeAttribute(MEDIA_ATTR);
+      });
+      mediaButtons.clear();
+    }
+    mediaButtons.forEach(function (control, media) {
+      if (!enabled || !media.isConnected || !media.matches(MEDIA_SELECTOR)) {
+        control.remove();
+        media.removeAttribute(MEDIA_ATTR);
+        mediaButtons.delete(media);
+      } else if (control.parentNode !== media.parentNode || control.nextSibling !== media) {
+        if (media.parentNode) media.parentNode.insertBefore(control, media);
+      }
+    });
+    if (!enabled) return;
+    document.body.querySelectorAll(MEDIA_SELECTOR).forEach(function (media) {
+      if (mediaButtons.has(media) || !media.parentNode) return;
+      var button = document.createElement('span');
+      var label = media.tagName === 'VIDEO' ? '视频' : '图片';
+      button.className = 'zhihu-moyu-media-toggle';
+      button.setAttribute('role', 'button');
+      button.setAttribute('tabindex', '0');
+      button.setAttribute('aria-expanded', 'false');
+      button.textContent = '显示' + label;
+      button.title = '点击展开' + label;
+      media.setAttribute(MEDIA_ATTR, 'closed');
+      function toggle(event) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        var open = media.getAttribute(MEDIA_ATTR) !== 'open';
+        media.setAttribute(MEDIA_ATTR, open ? 'open' : 'closed');
+        button.setAttribute('aria-expanded', String(open));
+        button.textContent = (open ? '收起' : '显示') + label;
+        button.title = (open ? '点击收起' : '点击展开') + label;
+      }
+      button.addEventListener('click', toggle, true);
+      button.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' || event.key === ' ') toggle(event);
+      }, true);
+      mediaButtons.set(media, button);
+      media.parentNode.insertBefore(button, media);
+    });
   }
 
   function normalizeText(text) {
@@ -992,6 +1100,7 @@
     applyRootClasses();
     applyBossTitle();
     ensureBossOverlay();
+    syncMedia();
     if (state.compact && !isSigninPage()) {
       hideTopBars();
       hideWriteBoxes();
@@ -1029,6 +1138,7 @@
   function toggleHideImages() {
     saveSetting('hideImages', !state.hideImages);
     applyRootClasses();
+    syncMedia();
     return state.hideImages;
   }
 
@@ -1075,7 +1185,7 @@
   }
 
   function startObserver() {
-    var target = document.body || document.documentElement;
+    var target = document.documentElement;
     if (!target || typeof MutationObserver !== 'function') return;
     var observer = new MutationObserver(function () {
       schedulePatrol();
@@ -1092,7 +1202,7 @@
       GM_registerMenuCommand('老板键隐藏/恢复页面（Alt+Z 或连按 Esc）', function () {
         setBoss(!state.boss);
       });
-      GM_registerMenuCommand('隐藏/显示正文图片（当前：' + (state.hideImages ? '已隐藏' : '显示') + '）', function () {
+      GM_registerMenuCommand('切换图片逐张折叠', function () {
         toggleHideImages();
       });
     } catch (e) { /* ignore */ }
@@ -1100,12 +1210,26 @@
 
   function bootstrap() {
     loadSettings();
-    injectStyle();
-    applyRootClasses();
+    function prepare() {
+      if (!document.documentElement) return false;
+      injectStyle();
+      applyRootClasses();
+      watchHead();
+      return true;
+    }
+    prepare();
+    if (!document.head || !document.documentElement) {
+      var early = new MutationObserver(function () {
+        if (prepare() && watchHead()) early.disconnect();
+        else if (document.head && headObserver) early.disconnect();
+      });
+      early.observe(document, { childList: true, subtree: true });
+    }
     hookHistory();
     document.addEventListener('keydown', onKeydown, true);
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', function () {
+        prepare();
         patrol();
         startObserver();
       }, { once: true });
@@ -1119,7 +1243,7 @@
   }
 
   window.__zhihuMoyu = {
-    version: '1.1.2',
+    version: '1.2.1',
     getState: function () {
       return { compact: state.compact, boss: state.boss, hideImages: state.hideImages };
     },
