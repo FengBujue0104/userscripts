@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知乎摸鱼阅读
 // @namespace    zhihu-moyu
-// @version      1.2.1
+// @version      1.2.2
 // @updateURL    https://scripts.fengbujue.com/misc/zhihu-moyu.meta.js
 // @downloadURL  https://scripts.fengbujue.com/misc/zhihu-moyu.user.js
 // @description  新标签页标题与中性图标、低饱和控件、图片按需展开。保留正文与热搜，Alt+Z/双 Esc 老板键，Alt+X 切换精简模式。
@@ -25,6 +25,7 @@
  * 本脚本不发起任何网络请求，也不读取或上传账号数据。
  *
  * 1.2.1：用低饱和蓝灰色代替全灰，控件去色不再叠加，正文保持原色。
+ * 1.2.2：仅折叠正文、内容封面和视频，保留头像、表情、图标及已隐藏模块。
  * 1.2.0：全域标签伪装、灰度控件、逐张图片展开，保留旧布局/快捷键。
  * 1.1.2：脚本头加入 scripts.fengbujue.com 的更新地址（@updateURL / @downloadURL），功能不变。
  * 1.1.1：右栏改为白名单路径隐藏，避免 Sticky/Card 包裹层把其他模块一起放行。
@@ -44,6 +45,27 @@
   var ICON_URI = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="6" y="4" width="20" height="24" rx="2" fill="#fff" stroke="#888" stroke-width="2"/><path d="M10 10h12M10 15h12M10 20h8" stroke="#aaa" stroke-width="2"/></svg>');
   var MEDIA_ATTR = 'data-zhihu-moyu-media';
   var MEDIA_SELECTOR = 'picture, img:not(picture img), video';
+  // 白名单：仅回答、文章、问题描述、信息流内容与评论中的媒体。
+  var MEDIA_CONTENT_SELECTOR = [
+    '.RichContent-inner', '.RichText', '.ztext', '.Post-RichTextContainer',
+    '.Post-RichText', '.QuestionRichText', '.QuestionHeader-detail',
+    '.CommentContent', '.CommentItem-content', '.CommentItemV2-content',
+    '.CommentRichText', '.PinContent', '.PinItem-content',
+    '.RichContent-cover', '.ContentItem-image', '.ContentItem-video',
+    '.Post-TitleImage', '.VideoCard', '.ZVideoItem'
+  ].join(', ');
+  // 排除界面装饰、身份图片、原生表情/贴纸、编辑器以及脚本已经隐藏的模块。
+  var MEDIA_CANDIDATE_SELECTOR = ':is(' + MEDIA_CONTENT_SELECTOR + ') :is(' + MEDIA_SELECTOR + '), :is(' + MEDIA_CONTENT_SELECTOR + '):is(' + MEDIA_SELECTOR + ')';
+  var MEDIA_EXCLUDE_SELECTOR = [
+    '.AppHeader', '.PageHeader', '.SearchBar', 'header[role="banner"]',
+    'nav', '[role="navigation"]', '[role="toolbar"]', 'footer',
+    '.HotSearchCard', '.AuthorInfo', '.UserLink', '.ProfileHeader',
+    '[class*="avatar" i]', '[class*="emoji" i]', '[class*="emoticon" i]',
+    '[class*="sticker" i]', '[class*="icon" i]', '[class*="logo" i]',
+    '[class*="badge" i]', '[data-emoji]', '[data-emoticon]', '[data-sticker]',
+    '[contenteditable="true"]', '[role="textbox"]', '.SignContainer', '.SignFlow',
+    '.WriteArea', '[hidden]', '[aria-hidden="true"]', '[' + HIDE_ATTR + ']'
+  ].join(', ');
   var mediaButtons = new Map();
   var iconRels = new Map();
   var headObserver;
@@ -302,8 +324,8 @@
       'html.zhihu-moyu-compact :is(.VoteButton--up, .VoteButton--down):is([aria-pressed="true"], .is-active) {',
       '  background-color: #56738f !important; color: #fff !important;',
       '}',
-      '/* 在 DOM 扫描前即折叠媒体，避免首屏闪现；不修改 src/srcset 或懒加载属性 */',
-      'html.zhihu-moyu-img-hide :is(picture, img:not(picture img), video):not([' + MEDIA_ATTR + '="open"]) { display:none !important; }',
+      '/* 仅折叠通过内容分类、已经由 JS 标记的媒体，避免 CSS 误伤界面元素 */',
+      'html.zhihu-moyu-img-hide [' + MEDIA_ATTR + '="closed"] { display:none !important; }',
       'html:not(.zhihu-moyu-img-hide) .zhihu-moyu-media-toggle { display:none !important; }',
       '.zhihu-moyu-media-toggle {',
       '  display: inline-flex !important; align-items: center; justify-content: center;',
@@ -413,6 +435,51 @@
     return true;
   }
 
+  function isDecorativeImage(img) {
+    if (!img) return false;
+    if (img.closest(MEDIA_EXCLUDE_SELECTOR)) return true;
+    var labels = ['alt', 'title', 'aria-label'].map(function (name) {
+      return (img.getAttribute(name) || '').trim();
+    });
+    if (labels.some(function (label) {
+      return /^(?:头像|用户头像|知乎|知乎图标|知乎标志|图标|表情|表情包|贴纸|emoji|emoticon|sticker|avatar|icon|logo)$/i.test(label) ||
+        /^\[[^\[\]\r\n]{1,20}\]$/.test(label);
+    })) return true;
+    var sources = [img.getAttribute('src'), img.getAttribute('data-src'), img.currentSrc];
+    if (sources.some(function (src) {
+      if (!src || /^data:/i.test(src)) return false;
+      return /(?:^|[\/_.-])(?:emoji|emoticon|sticker|avatar|icon|logo)(?:[\/_.-]|$)/i.test(src.split('?')[0]);
+    })) return true;
+    // 只把具有实际小尺寸的图像视为内联装饰；零尺寸（未加载/已折叠）不作依据。
+    var w = Number(img.getAttribute('width')) || 0;
+    var h = Number(img.getAttribute('height')) || 0;
+    if (w > 0 && h > 0 && w <= 48 && h <= 48) return true;
+    if (img.naturalWidth > 0 && img.naturalHeight > 0 &&
+        img.naturalWidth <= 48 && img.naturalHeight <= 48) return true;
+    var rect = img.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.width <= 48 && rect.height <= 48;
+  }
+
+  function isContentMedia(media) {
+    if (!media.isConnected || !media.matches(MEDIA_SELECTOR) || !media.parentNode) return false;
+    if (!media.closest(MEDIA_CONTENT_SELECTOR) || media.closest(MEDIA_EXCLUDE_SELECTOR)) return false;
+    if (media.tagName === 'PICTURE') {
+      var inner = media.querySelector('img');
+      if (!inner || isDecorativeImage(inner)) return false;
+    }
+    if (media.tagName === 'IMG' && isDecorativeImage(media)) return false;
+    // 已由 CSS 或脚本隐藏的整块内容无需额外按钮。已折叠媒体自身 display:none 是预期值。
+    for (var el = media.parentElement; el && el !== document.body; el = el.parentElement) {
+      var style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+    }
+    if (!media.hasAttribute(MEDIA_ATTR)) {
+      var ownStyle = window.getComputedStyle(media);
+      if (ownStyle.display === 'none' || ownStyle.visibility === 'hidden' || ownStyle.visibility === 'collapse') return false;
+    }
+    return true;
+  }
+
   function syncMedia() {
     if (!document.body) return;
     var enabled = state.compact && !isSigninPage() && state.hideImages;
@@ -426,7 +493,7 @@
       mediaButtons.clear();
     }
     mediaButtons.forEach(function (control, media) {
-      if (!enabled || !media.isConnected || !media.matches(MEDIA_SELECTOR)) {
+      if (!enabled || !isContentMedia(media)) {
         control.remove();
         media.removeAttribute(MEDIA_ATTR);
         mediaButtons.delete(media);
@@ -435,8 +502,8 @@
       }
     });
     if (!enabled) return;
-    document.body.querySelectorAll(MEDIA_SELECTOR).forEach(function (media) {
-      if (mediaButtons.has(media) || !media.parentNode) return;
+    document.body.querySelectorAll(MEDIA_CANDIDATE_SELECTOR).forEach(function (media) {
+      if (mediaButtons.has(media) || !isContentMedia(media)) return;
       var button = document.createElement('span');
       var label = media.tagName === 'VIDEO' ? '视频' : '图片';
       button.className = 'zhihu-moyu-media-toggle';
@@ -1100,7 +1167,6 @@
     applyRootClasses();
     applyBossTitle();
     ensureBossOverlay();
-    syncMedia();
     if (state.compact && !isSigninPage()) {
       hideTopBars();
       hideWriteBoxes();
@@ -1109,6 +1175,8 @@
     } else if (!state.compact || isSigninPage()) {
       restoreHidden();
     }
+    // 顶栏与侧栏先完成精简，随后才为仍可见的内容媒体创建按钮。
+    syncMedia();
   }
 
   function schedulePatrol() {
@@ -1190,7 +1258,16 @@
     var observer = new MutationObserver(function () {
       schedulePatrol();
     });
-    observer.observe(target, { childList: true, subtree: true });
+    observer.observe(target, {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ['class', 'src', 'srcset', 'data-src', 'alt', 'title',
+        'aria-label', 'aria-hidden', 'width', 'height', 'hidden', 'contenteditable',
+        'data-emoji', 'data-emoticon', 'data-sticker']
+    });
+    // 懒加载完成后也重新分类：例如最初未知尺寸、加载后发现是小表情。
+    document.addEventListener('load', function (event) {
+      if (event.target && event.target.tagName === 'IMG') schedulePatrol();
+    }, true);
   }
 
   function registerMenu() {
@@ -1243,7 +1320,7 @@
   }
 
   window.__zhihuMoyu = {
-    version: '1.2.1',
+    version: '1.2.2',
     getState: function () {
       return { compact: state.compact, boss: state.boss, hideImages: state.hideImages };
     },
