@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         知乎摸鱼阅读
 // @namespace    zhihu-moyu
-// @version      1.2.2
+// @version      1.2.3
 // @updateURL    https://scripts.fengbujue.com/misc/zhihu-moyu.meta.js
 // @downloadURL  https://scripts.fengbujue.com/misc/zhihu-moyu.user.js
 // @description  新标签页标题与中性图标、低饱和控件、图片按需展开。保留正文与热搜，Alt+Z/双 Esc 老板键，Alt+X 切换精简模式。
@@ -17,7 +17,7 @@
 // ==/UserScript==
 
 /*
- * 知乎摸鱼阅读 1.2.1
+ * 知乎摸鱼阅读 1.2.3
  *
  * 精简模式（默认开启）：使用中性标签、低饱和控件和可点击展开的图片，隐藏整条顶栏和首页「发想法」创作框，
  * 侧栏只留「大家都在搜」并在右侧原位常驻（滚动时 sticky），正文居中。
@@ -25,6 +25,7 @@
  * 本脚本不发起任何网络请求，也不读取或上传账号数据。
  *
  * 1.2.1：用低饱和蓝灰色代替全灰，控件去色不再叠加，正文保持原色。
+ * 1.2.3：增量媒体扫描、合并结构变化、后台标签页暂停扫描；减少强制布局与滤镜。
  * 1.2.2：仅折叠正文、内容封面和视频，保留头像、表情、图标及已隐藏模块。
  * 1.2.0：全域标签伪装、灰度控件、逐张图片展开，保留旧布局/快捷键。
  * 1.1.2：脚本头加入 scripts.fengbujue.com 的更新地址（@updateURL / @downloadURL），功能不变。
@@ -45,6 +46,7 @@
   var ICON_URI = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="6" y="4" width="20" height="24" rx="2" fill="#fff" stroke="#888" stroke-width="2"/><path d="M10 10h12M10 15h12M10 20h8" stroke="#aaa" stroke-width="2"/></svg>');
   var MEDIA_ATTR = 'data-zhihu-moyu-media';
   var MEDIA_SELECTOR = 'picture, img:not(picture img), video';
+  var MEDIA_RAW_SELECTOR = 'picture,img,video';
   // 白名单：仅回答、文章、问题描述、信息流内容与评论中的媒体。
   var MEDIA_CONTENT_SELECTOR = [
     '.RichContent-inner', '.RichText', '.ztext', '.Post-RichTextContainer',
@@ -55,7 +57,6 @@
     '.Post-TitleImage', '.VideoCard', '.ZVideoItem'
   ].join(', ');
   // 排除界面装饰、身份图片、原生表情/贴纸、编辑器以及脚本已经隐藏的模块。
-  var MEDIA_CANDIDATE_SELECTOR = ':is(' + MEDIA_CONTENT_SELECTOR + ') :is(' + MEDIA_SELECTOR + '), :is(' + MEDIA_CONTENT_SELECTOR + '):is(' + MEDIA_SELECTOR + ')';
   var MEDIA_EXCLUDE_SELECTOR = [
     '.AppHeader', '.PageHeader', '.SearchBar', 'header[role="banner"]',
     'nav', '[role="navigation"]', '[role="toolbar"]', 'footer',
@@ -150,12 +151,7 @@
       'html.zhihu-moyu-compact .Sticky.AppHeader,',
       'html.zhihu-moyu-compact .AppHeader-inner,',
       'html.zhihu-moyu-compact .Sticky--holder,',
-      'html.zhihu-moyu-compact div:not(#root):not(:has(main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain)):has(> header.AppHeader),',
-      'html.zhihu-moyu-compact div:not(#root):not(:has(main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain)):has(> header[role="banner"]),',
-      'html.zhihu-moyu-compact div:not(#root):not(:has(main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain)):has(> .AppHeader),',
-      'html.zhihu-moyu-compact header.AppHeader + div:empty,',
-      'html.zhihu-moyu-compact div:not(#root):not(:has(main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain)):has(> header.AppHeader) + div:empty,',
-      'html.zhihu-moyu-compact div:not(#root):not(:has(main, .App-main, .QuestionPage, .Topstory-container, .Search-container, .Post-Main, .Post-NormalMain)):has(> .AppHeader) + div:empty {',
+      'html.zhihu-moyu-compact header.AppHeader + div:empty {',
       '  display: none !important;',
       '  visibility: hidden !important;',
       '  height: 0 !important;',
@@ -312,11 +308,18 @@
       'html.zhihu-moyu-compact .PageHeader:not(:has(.SearchTabs)) { display: none !important; }',
       'html.zhihu-moyu-compact .PageHeader:has(.SearchTabs) { top: 0 !important; }',
 
-      '/* 低饱和主题：仅处理控件，不给整栏/正文叠加滤镜；同一控件只处理外层 */',
-      'html.zhihu-moyu-compact :is(button, .Button, [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="menuitem"], input, select, textarea, a:not(:has(img, picture, video)), svg, .VoteButton, .Tag, .Badge):not(:is(button, .Button, [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="menuitem"], a:not(:has(img, picture, video)), .VoteButton, .Tag, .Badge) *) {',
-      '  filter: saturate(0.35) !important;',
-      '  accent-color: #7890a3 !important;',
+      '/* 低饱和彩色控件：直接使用颜色，避免大量 filter 合成层。正文和图片保持原色。 */',
+      'html.zhihu-moyu-compact :is(button, .Button, [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="menuitem"], input, select, textarea, .Tag, .Badge) {',
+      '  color: #526b80 !important; accent-color: #7890a3 !important;',
       '}',
+      'html.zhihu-moyu-compact :is(.Button--primary, .Button--blue, .Button--green, .Button--red, .Button--orange, .Button--yellow) {',
+      '  color: #526b80 !important; border-color: #b8c8d5 !important; background-color: #edf2f7 !important;',
+      '}',
+      'html.zhihu-moyu-compact :is(.Button--primary, .Button--blue, .Button--green, .Button--red):is([aria-pressed="true"], [aria-selected="true"], .is-active) {',
+      '  color: #fff !important; background-color: #56738f !important; border-color: #56738f !important;',
+      '}',
+      'html.zhihu-moyu-compact :is(.ContentItem-actions, .RichContent-actions, .CommentItemV2-footer, .CommentItem-footer) a { color: #526b80 !important; }',
+      'html.zhihu-moyu-compact :is(button, .Button, [role="button"], [role="tab"]) svg { color: inherit !important; }',
       'html.zhihu-moyu-compact :is(.VoteButton--up, .VoteButton--down):not([aria-pressed="true"]):not(.is-active) {',
       '  background-color: #edf2f7 !important; color: #4c6884 !important;',
       '}',
@@ -360,7 +363,7 @@
       el.id = STYLE_ID;
       (document.head || document.documentElement).appendChild(el);
     }
-    if (el.textContent !== cssText()) el.textContent = cssText();
+    if (!el.textContent) el.textContent = cssText();
   }
 
   function applyRootClasses() {
@@ -430,12 +433,23 @@
   function watchHead() {
     if (!document.head || headObserver) return false;
     applyBossTitle();
-    headObserver = new MutationObserver(applyBossTitle);
+    headObserver = new MutationObserver(function (records) {
+      if (!(state.compact || state.boss)) return;
+      var changed = records.some(function (record) {
+        var target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        if (target && target.matches('title, link[rel~="icon"], link[rel="apple-touch-icon"], link[rel="mask-icon"], #' + ICON_ID)) return true;
+        if (record.type !== 'childList') return false;
+        return Array.from(record.addedNodes).concat(Array.from(record.removedNodes)).some(function (node) {
+          return node.nodeType === 1 && node.matches('title, link[rel~="icon"], link[rel="apple-touch-icon"], link[rel="mask-icon"], #' + ICON_ID);
+        });
+      });
+      if (changed) applyBossTitle();
+    });
     headObserver.observe(document.head, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['rel', 'href'] });
     return true;
   }
 
-  function isDecorativeImage(img) {
+  function isDecorativeImage(img, media) {
     if (!img) return false;
     if (img.closest(MEDIA_EXCLUDE_SELECTOR)) return true;
     var labels = ['alt', 'title', 'aria-label'].map(function (name) {
@@ -456,23 +470,31 @@
     if (w > 0 && h > 0 && w <= 48 && h <= 48) return true;
     if (img.naturalWidth > 0 && img.naturalHeight > 0 &&
         img.naturalWidth <= 48 && img.naturalHeight <= 48) return true;
+    if (media && media.getAttribute(MEDIA_ATTR) === 'closed') return false;
     var rect = img.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0 && rect.width <= 48 && rect.height <= 48;
   }
 
-  function isContentMedia(media) {
+  // Batch shared ancestor visibility checks; read all styles before writing any DOM.
+  function hiddenByAncestor(el, cache) {
+    if (!el || el === document.body) return false;
+    if (cache.has(el)) return cache.get(el);
+    var style = window.getComputedStyle(el);
+    var hidden = style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+      hiddenByAncestor(el.parentElement, cache);
+    cache.set(el, hidden);
+    return hidden;
+  }
+
+  function isContentMedia(media, cache) {
     if (!media.isConnected || !media.matches(MEDIA_SELECTOR) || !media.parentNode) return false;
     if (!media.closest(MEDIA_CONTENT_SELECTOR) || media.closest(MEDIA_EXCLUDE_SELECTOR)) return false;
     if (media.tagName === 'PICTURE') {
       var inner = media.querySelector('img');
-      if (!inner || isDecorativeImage(inner)) return false;
+      if (!inner || isDecorativeImage(inner, media)) return false;
     }
-    if (media.tagName === 'IMG' && isDecorativeImage(media)) return false;
-    // 已由 CSS 或脚本隐藏的整块内容无需额外按钮。已折叠媒体自身 display:none 是预期值。
-    for (var el = media.parentElement; el && el !== document.body; el = el.parentElement) {
-      var style = window.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
-    }
+    if (media.tagName === 'IMG' && isDecorativeImage(media, media)) return false;
+    if (hiddenByAncestor(media.parentElement, cache)) return false;
     if (!media.hasAttribute(MEDIA_ATTR)) {
       var ownStyle = window.getComputedStyle(media);
       if (ownStyle.display === 'none' || ownStyle.visibility === 'hidden' || ownStyle.visibility === 'collapse') return false;
@@ -480,55 +502,127 @@
     return true;
   }
 
-  function syncMedia() {
+  function mediaEnabled() {
+    return state.compact && !isSigninPage() && state.hideImages;
+  }
+
+  function removeMediaControl(media) {
+    var control = mediaButtons.get(media);
+    if (control) control.remove();
+    media.removeAttribute(MEDIA_ATTR);
+    mediaButtons.delete(media);
+  }
+
+  function clearMedia() {
+    mediaButtons.forEach(function (_, media) { removeMediaControl(media); });
+    pendingMedia.clear();
+    dirtyMediaRoots.clear();
+  }
+
+  function addMediaControl(media) {
+    var button = document.createElement('span');
+    var label = media.tagName === 'VIDEO' ? '视频' : '图片';
+    button.className = 'zhihu-moyu-media-toggle';
+    button.setAttribute('role', 'button');
+    button.setAttribute('tabindex', '0');
+    button.setAttribute('aria-expanded', 'false');
+    button.textContent = '显示' + label;
+    button.title = '点击展开' + label;
+    media.setAttribute(MEDIA_ATTR, 'closed');
+    function toggle(event) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      var open = media.getAttribute(MEDIA_ATTR) !== 'open';
+      media.setAttribute(MEDIA_ATTR, open ? 'open' : 'closed');
+      button.setAttribute('aria-expanded', String(open));
+      button.textContent = (open ? '收起' : '显示') + label;
+      button.title = (open ? '点击收起' : '点击展开') + label;
+    }
+    button.addEventListener('click', toggle, true);
+    button.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' || event.key === ' ') toggle(event);
+    }, true);
+    mediaButtons.set(media, button);
+    media.parentNode.insertBefore(button, media);
+  }
+
+  var pendingMedia = new Set();
+  var dirtyMediaRoots = new Set();
+  var MAX_MEDIA_BATCH = 96;
+  var MAX_DIRTY_ROOTS = 160;
+  var fullMedia = false;
+
+  function normalizedMedia(node) {
+    if (!node || node.nodeType !== 1) return null;
+    if (node.tagName === 'IMG' || node.tagName === 'SOURCE') return node.closest('picture') || (node.tagName === 'IMG' ? node : null);
+    return node.matches('picture,video') ? node : null;
+  }
+
+  function enqueueMedia(node) {
+    var media = normalizedMedia(node);
+    if (media) pendingMedia.add(media);
+  }
+
+  function collectMedia(root) {
+    if (!root || root.nodeType !== 1) return;
+    enqueueMedia(root);
+    root.querySelectorAll(MEDIA_RAW_SELECTOR).forEach(enqueueMedia);
+  }
+
+  function queueMediaRoot(root) {
+    if (!mediaEnabled() || !root || root.nodeType !== 1 || fullMedia) return;
+    if (root.matches(MEDIA_RAW_SELECTOR + ',source')) { enqueueMedia(root); return; }
+    if (!root.querySelector(MEDIA_RAW_SELECTOR)) return;
+    if (dirtyMediaRoots.size >= MAX_DIRTY_ROOTS) {
+      fullMedia = true;
+      dirtyMediaRoots.clear();
+    } else {
+      dirtyMediaRoots.add(root);
+    }
+  }
+
+  function syncMedia(force) {
     if (!document.body) return;
-    var enabled = state.compact && !isSigninPage() && state.hideImages;
-    // SPA 进入另一篇内容时，即使站点复用了图片节点，也重新折叠。
     if (lastMediaLocation !== location.href) {
       lastMediaLocation = location.href;
-      mediaButtons.forEach(function (control, media) {
-        control.remove();
-        media.removeAttribute(MEDIA_ATTR);
-      });
-      mediaButtons.clear();
+      clearMedia();
+      force = true;
     }
-    mediaButtons.forEach(function (control, media) {
-      if (!enabled || !isContentMedia(media)) {
-        control.remove();
-        media.removeAttribute(MEDIA_ATTR);
-        mediaButtons.delete(media);
+    if (!mediaEnabled()) { clearMedia(); fullMedia = false; return; }
+    if (force || fullMedia) {
+      fullMedia = false;
+      dirtyMediaRoots.clear();
+      mediaButtons.forEach(function (_, media) { pendingMedia.add(media); });
+      collectMedia(document.body);
+    } else {
+      // Do not scan nested dirty roots twice.
+      dirtyMediaRoots.forEach(function (root) {
+        var p = root.parentElement;
+        while (p && !dirtyMediaRoots.has(p)) p = p.parentElement;
+        if (!p) collectMedia(root);
+      });
+      dirtyMediaRoots.clear();
+    }
+    var batch = [];
+    var cache = new WeakMap();
+    for (var media of pendingMedia) {
+      pendingMedia.delete(media);
+      batch.push([media, isContentMedia(media, cache)]);
+      if (batch.length >= MAX_MEDIA_BATCH) break;
+    }
+    // Separate reads and writes, avoiding repeated forced style/layout calculation.
+    batch.forEach(function (entry) {
+      var media = entry[0];
+      var control = mediaButtons.get(media);
+      if (!entry[1]) {
+        if (control) removeMediaControl(media);
+      } else if (!control) {
+        addMediaControl(media);
       } else if (control.parentNode !== media.parentNode || control.nextSibling !== media) {
         if (media.parentNode) media.parentNode.insertBefore(control, media);
       }
     });
-    if (!enabled) return;
-    document.body.querySelectorAll(MEDIA_CANDIDATE_SELECTOR).forEach(function (media) {
-      if (mediaButtons.has(media) || !isContentMedia(media)) return;
-      var button = document.createElement('span');
-      var label = media.tagName === 'VIDEO' ? '视频' : '图片';
-      button.className = 'zhihu-moyu-media-toggle';
-      button.setAttribute('role', 'button');
-      button.setAttribute('tabindex', '0');
-      button.setAttribute('aria-expanded', 'false');
-      button.textContent = '显示' + label;
-      button.title = '点击展开' + label;
-      media.setAttribute(MEDIA_ATTR, 'closed');
-      function toggle(event) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        var open = media.getAttribute(MEDIA_ATTR) !== 'open';
-        media.setAttribute(MEDIA_ATTR, open ? 'open' : 'closed');
-        button.setAttribute('aria-expanded', String(open));
-        button.textContent = (open ? '收起' : '显示') + label;
-        button.title = (open ? '点击收起' : '点击展开') + label;
-      }
-      button.addEventListener('click', toggle, true);
-      button.addEventListener('keydown', function (event) {
-        if (event.key === 'Enter' || event.key === ' ') toggle(event);
-      }, true);
-      mediaButtons.set(media, button);
-      media.parentNode.insertBefore(button, media);
-    });
+    if (pendingMedia.size) schedulePatrol(false, true);
   }
 
   function normalizeText(text) {
@@ -549,7 +643,9 @@
     if (el.classList && el.classList.contains('HotSearchCard')) return;
     if (el.getAttribute && (el.getAttribute('data-moyu-keep') === '1' || el.getAttribute('data-moyu-path') === '1')) return;
     if (el.getAttribute && el.getAttribute('data-zhihu-moyu-hotsearch')) return;
+    if (el.getAttribute(HIDE_ATTR) === (reason || '1') && el.style.getPropertyValue('display') === 'none') return;
     el.setAttribute(HIDE_ATTR, reason || '1');
+    queueMediaRoot(el);
     el.style.setProperty('display', 'none', 'important');
     el.style.setProperty('visibility', 'hidden', 'important');
     el.style.setProperty('height', '0', 'important');
@@ -563,6 +659,7 @@
   function clearForceHide(el) {
     if (!el || el.nodeType !== 1) return;
     el.removeAttribute(HIDE_ATTR);
+    queueMediaRoot(el);
     el.style.removeProperty('display');
     el.style.removeProperty('visibility');
     el.style.removeProperty('height');
@@ -1056,7 +1153,10 @@
   function keepHotSearchInSidebar() {
     clearSidebarMarks();
 
-    var titles = findHotSearchTitles(document);
+    var sidebarRoots = getSidebarRoots();
+    var titles = [];
+    sidebarRoots.forEach(function (root) { titles = titles.concat(findHotSearchTitles(root)); });
+    if (!titles.length) titles = findHotSearchTitles(document);
     var usedRoots = new Set();
     var i;
 
@@ -1112,15 +1212,17 @@
 
   function closeLoginModals() {
     if (!state.compact || isSigninPage()) return;
+    var closed = false;
     var wrappers = document.querySelectorAll('.Modal-wrapper, .Modal');
     for (var i = 0; i < wrappers.length; i++) {
       var el = wrappers[i];
       if (!el.querySelector('.SignContainer, .SignFlow, .Login-content')) continue;
       var closeBtn = el.querySelector('.Modal-closeButton, .SignFlowQRImage-closeButton');
       if (closeBtn && closeBtn.click) {
-        try { closeBtn.click(); } catch (e) { /* ignore */ }
+        try { closeBtn.click(); closed = true; } catch (e) { /* ignore */ }
       }
     }
+    return closed;
   }
 
   function restoreHidden() {
@@ -1163,50 +1265,108 @@
     }
   }
 
-  function patrol() {
+  var bodyObserver;
+  var bodyObserverOptions = {
+    childList: true, subtree: true, attributes: true,
+    attributeFilter: ['class', 'src', 'srcset', 'data-src', 'alt', 'title',
+      'aria-label', 'aria-hidden', 'width', 'height', 'hidden', 'contenteditable',
+      'data-emoji', 'data-emoticon', 'data-sticker', 'placeholder']
+  };
+  var layoutDirty = false;
+  var patrolTimer = null;
+  var lastLayoutTime = 0;
+  var lastLocation = location.href;
+  var wasCompact = null;
+  var LAYOUT_INTERVAL = 450;
+  var LAYOUT_SEL = '.AppHeader,header[role="banner"],.Sticky--holder,.WriteArea,[class*="WriteArea"],.GlobalWrite,.TopstoryWrite,[class*="TopstoryWrite"],.HomeWrite,[class*="HomeWrite"],.WriteIndex,[class*="WriteIndex"],.Topstory-write,.Modal-wrapper,.Modal,.SignContainer,.SignFlow,.Login-content,.HotSearchCard,[class*="HotSearch"],[data-moyu-sidebar],[data-zhihu-moyu-sidebar],' + SIDEBAR_ROOT_SEL + ',' + MAIN_COL_SEL;
+
+  function observeBody() {
+    if (bodyObserver && document.documentElement) bodyObserver.observe(document.documentElement, bodyObserverOptions);
+  }
+
+  function withObserverPaused(fn) {
+    // Our own insertions/removals must not restart the patrol.
+    if (bodyObserver) {
+      var records = bodyObserver.takeRecords();
+      if (records.length) processMutations(records);
+      bodyObserver.disconnect();
+    }
+    try { fn(); } finally { observeBody(); }
+  }
+
+  function patrolLayout() {
     applyRootClasses();
     applyBossTitle();
     ensureBossOverlay();
-    if (state.compact && !isSigninPage()) {
+    var compact = state.compact && !isSigninPage();
+    if (compact) {
       hideTopBars();
       hideWriteBoxes();
       keepHotSearchInSidebar();
-      closeLoginModals();
-    } else if (!state.compact || isSigninPage()) {
+      if (closeLoginModals() && mediaEnabled()) fullMedia = true;
+    } else if (wasCompact !== false) {
       restoreHidden();
     }
-    // 顶栏与侧栏先完成精简，随后才为仍可见的内容媒体创建按钮。
-    syncMedia();
+    wasCompact = compact;
+    lastLayoutTime = Date.now();
   }
 
-  function schedulePatrol() {
-    if (state.scheduled) return;
-    state.scheduled = true;
-    var run = function () {
-      state.scheduled = false;
-      patrol();
-    };
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
-    else setTimeout(run, 16);
+  function flushPatrol(force) {
+    patrolTimer = null;
+    if (document.hidden && !force) { layoutDirty = true; fullMedia = true; pendingMedia.clear(); dirtyMediaRoots.clear(); return; }
+    var navigation = lastLocation !== location.href;
+    if (navigation) { lastLocation = location.href; layoutDirty = true; fullMedia = true; }
+    withObserverPaused(function () {
+      if (force || (layoutDirty && Date.now() - lastLayoutTime >= LAYOUT_INTERVAL)) {
+        layoutDirty = false;
+        patrolLayout();
+        // forceHide/clearForceHide already queue affected media roots; ordinary layout changes
+        // do not rescan the whole feed.
+      }
+      if (force || fullMedia || pendingMedia.size || dirtyMediaRoots.size || navigation) syncMedia(force);
+    });
+    if (layoutDirty || pendingMedia.size || dirtyMediaRoots.size || fullMedia) schedulePatrol(false, true);
+  }
+
+  function patrol() {
+    if (patrolTimer !== null) { clearTimeout(patrolTimer); patrolTimer = null; }
+    flushPatrol(true);
+  }
+
+  function schedulePatrol(layout, media) {
+    if (layout) layoutDirty = true;
+    if (document.hidden) {
+      if (layout || media || lastLocation !== location.href) { fullMedia = true; layoutDirty = true; }
+      pendingMedia.clear();
+      dirtyMediaRoots.clear();
+      return;
+    }
+    if (patrolTimer !== null) return;
+    var delay = (pendingMedia.size || dirtyMediaRoots.size || fullMedia) ? 70 :
+      (layoutDirty ? Math.max(70, LAYOUT_INTERVAL - (Date.now() - lastLayoutTime)) : 120);
+    patrolTimer = setTimeout(function () { flushPatrol(false); }, delay);
   }
 
   function setCompact(on) {
     saveSetting('compact', !!on);
-    if (!state.compact) restoreHidden();
     patrol();
   }
 
   function setBoss(on) {
     saveSetting('boss', !!on);
-    ensureBossOverlay();
-    applyRootClasses();
-    applyBossTitle();
+    withObserverPaused(function () {
+      ensureBossOverlay();
+      applyRootClasses();
+      applyBossTitle();
+    });
   }
 
   function toggleHideImages() {
     saveSetting('hideImages', !state.hideImages);
-    applyRootClasses();
-    syncMedia();
+    withObserverPaused(function () {
+      applyRootClasses();
+      syncMedia(true);
+    });
     return state.hideImages;
   }
 
@@ -1244,30 +1404,93 @@
         if (typeof original !== 'function') return;
         history[name] = function () {
           var result = original.apply(this, arguments);
-          schedulePatrol();
+          schedulePatrol(true, true);
           return result;
         };
       })(names[i]);
     }
-    window.addEventListener('popstate', schedulePatrol);
+    window.addEventListener('popstate', function () { schedulePatrol(true, true); });
+  }
+
+  function isOwnNode(node) {
+    var el = node.nodeType === 1 ? node : node.parentElement;
+    return !!(el && (el.id === BOSS_ID || el.id === STYLE_ID || el.id === ICON_ID || el.closest('.zhihu-moyu-media-toggle')));
+  }
+
+  function structuralNode(node) {
+    return node && node.nodeType === 1 && (node.matches(LAYOUT_SEL) || node.querySelector(LAYOUT_SEL));
+  }
+
+  function processMutations(records) {
+    if (document.hidden) {
+      // Background tabs keep only one dirty bit, not an unbounded queue.
+      if (state.compact && !isSigninPage()) { layoutDirty = true; fullMedia = mediaEnabled(); }
+      return;
+    }
+    if (lastLocation !== location.href) {
+      layoutDirty = true; fullMedia = true;
+    }
+    if (!state.compact || isSigninPage()) {
+      if (layoutDirty) schedulePatrol(true, true);
+      return;
+    }
+    var media = false, layout = false;
+    records.forEach(function (record) {
+      var target = record.target;
+      if (!target || isOwnNode(target) || (document.head && document.head.contains(target))) return;
+      if (record.type === 'attributes') {
+        if (target === document.documentElement || target === document.body) return;
+        // Source/size/label changes are relevant only to the affected media.
+        if (target.matches(MEDIA_RAW_SELECTOR + ',source')) {
+          if (mediaEnabled()) { enqueueMedia(target); media = true; }
+        } else if (['class','hidden','aria-hidden','contenteditable','data-emoji','data-emoticon','data-sticker'].indexOf(record.attributeName) !== -1) {
+          queueMediaRoot(target);
+          if (target.matches(LAYOUT_SEL) || target.closest(SIDEBAR_ROOT_SEL + ',.Modal-wrapper,.AppHeader')) layout = true;
+          media = media || dirtyMediaRoots.size > 0 || fullMedia;
+        } else if (record.attributeName === 'placeholder' && /想法/.test(target.getAttribute('placeholder') || '')) {
+          layout = true;
+        }
+      } else {
+        if (target.nodeType === 1 && target.closest(SIDEBAR_ROOT_SEL + ',.Modal-wrapper,.AppHeader,.WriteArea')) layout = true;
+        if (mediaEnabled() && normalizedMedia(target)) { enqueueMedia(target); media = true; }
+        Array.from(record.addedNodes).concat(Array.from(record.removedNodes)).forEach(function (node) {
+          if (node.nodeType !== 1) return;
+          if (isOwnNode(node)) {
+            if (node.matches('.zhihu-moyu-media-toggle') && !node.isConnected) queueMediaRoot(target);
+            return;
+          }
+          queueMediaRoot(node);
+          if (structuralNode(node)) layout = true;
+          // A generic composer may be inserted next to the feed, even without a known class.
+          if (node.parentElement && node.parentElement.matches('.Topstory-mainColumn,.TopstoryMain,.Topstory-container') &&
+              node.parentElement.children.length <= 6) layout = true;
+        });
+        media = media || pendingMedia.size > 0 || dirtyMediaRoots.size > 0 || fullMedia;
+      }
+    });
+    if (layout || media || layoutDirty || fullMedia) schedulePatrol(layout, media);
   }
 
   function startObserver() {
-    var target = document.documentElement;
-    if (!target || typeof MutationObserver !== 'function') return;
-    var observer = new MutationObserver(function () {
-      schedulePatrol();
-    });
-    observer.observe(target, {
-      childList: true, subtree: true, attributes: true,
-      attributeFilter: ['class', 'src', 'srcset', 'data-src', 'alt', 'title',
-        'aria-label', 'aria-hidden', 'width', 'height', 'hidden', 'contenteditable',
-        'data-emoji', 'data-emoticon', 'data-sticker']
-    });
-    // 懒加载完成后也重新分类：例如最初未知尺寸、加载后发现是小表情。
+    if (!document.documentElement || typeof MutationObserver !== 'function' || bodyObserver) return;
+    bodyObserver = new MutationObserver(processMutations);
+    observeBody();
     document.addEventListener('load', function (event) {
-      if (event.target && event.target.tagName === 'IMG') schedulePatrol();
+      if (!mediaEnabled() || !event.target || event.target.tagName !== 'IMG') return;
+      if (document.hidden) { fullMedia = true; return; }
+      if (!event.target.closest(MEDIA_CONTENT_SELECTOR) && !mediaButtons.has(event.target)) return;
+      enqueueMedia(event.target);
+      schedulePatrol(false, true);
     }, true);
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        if (patrolTimer !== null) { clearTimeout(patrolTimer); patrolTimer = null; }
+        if (pendingMedia.size || dirtyMediaRoots.size) fullMedia = true;
+        pendingMedia.clear(); dirtyMediaRoots.clear();
+      } else if (layoutDirty || fullMedia || lastLocation !== location.href) {
+        schedulePatrol(true, true);
+      }
+    });
   }
 
   function registerMenu() {
@@ -1307,20 +1530,19 @@
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', function () {
         prepare();
-        patrol();
         startObserver();
+        if (document.hidden) schedulePatrol(true, true); else patrol();
       }, { once: true });
     } else {
-      patrol();
       startObserver();
+      if (document.hidden) schedulePatrol(true, true); else patrol();
     }
-    setTimeout(patrol, 300);
-    setTimeout(patrol, 1200);
+    // Only observe changes after initial setup; no periodic whole-page sweeps.
     registerMenu();
   }
 
   window.__zhihuMoyu = {
-    version: '1.2.2',
+    version: '1.2.3',
     getState: function () {
       return { compact: state.compact, boss: state.boss, hideImages: state.hideImages };
     },
